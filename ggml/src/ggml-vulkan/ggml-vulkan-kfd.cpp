@@ -13,7 +13,9 @@
 // not tied to one backend: the first backend creates it and it is kept until the model is gone, i.e. no backend and no device
 // buffer is left on the device after both have lived at the same time (the weights or a compute buffer, and a backend); a
 // fitting pass with no_alloc (size 0) buffers is not that. At process exit (also a crash or a kill) the kernel destroys it.
-// GGML_VK_KFD_COMPUTE_PROFILE=0 turns it off.
+// In a process that also runs the ROCm runtime (a HIP backend next to Vulkan), that runtime acquires the VM of every KFD GPU
+// node, also of a device it does not use: our ACQUIRE_VM then fails with EBUSY, and the queue is created on that VM (the KFD
+// process and its VMs are one per process). GGML_VK_KFD_COMPUTE_PROFILE=0 turns it off.
 
 #include "ggml-vulkan-common.h"
 
@@ -52,6 +54,7 @@ struct kfd_dev_state {
     bool                armed     = false; // active, and a backend and a device buffer have lived at the same time (a model)
     bool                logged    = false; // the reason for no compute state was logged
     bool                vm        = false; // ACQUIRE_VM done (kept for the process lifetime: the KFD process lives with the mm)
+    bool                shared_vm = false; // the VM was acquired by another runtime of the process (EBUSY): the queue uses it
     int                 drm_fd    = -1;
     uint32_t            gpu_id    = 0;
     uint32_t            queue_id  = 0;
@@ -386,6 +389,9 @@ bool kfd_start(const vk_device & device, kfd_dev_state & st, std::string & why) 
         has_pci ? pci.pciDomain : 0, has_pci ? pci.pciBus : 0, has_pci ? pci.pciDevice : 0, has_pci ? pci.pciFunction : 0,
         (unsigned) node->prop("drm_render_minor"), (unsigned) node->prop("gfx_target_version"));
     st.where = where;
+    if (st.shared_vm) {
+        st.where += ", on the VM another runtime of this process acquired";
+    }
 
     if (g_kfd_fd < 0) {
         g_kfd_fd = open("/dev/kfd", O_RDWR | O_CLOEXEC);
@@ -412,9 +418,18 @@ bool kfd_start(const vk_device & device, kfd_dev_state & st, std::string & why) 
         }
         kfd_acquire_vm_args a = { (uint32_t) st.drm_fd, st.gpu_id };
         if (kfd_ioctl(GGML_KFD_IOC_ACQUIRE_VM, &a) != 0) {
-            why = std::string("KFD ACQUIRE_VM failed: ") + strerror(errno) +
-                  (errno == EBUSY ? " (another runtime in this process holds the GPU's KFD VM: it has the compute state already)" : "");
-            return false;
+            if (errno != EBUSY) {
+                why = std::string("KFD ACQUIRE_VM failed: ") + strerror(errno);
+                return false;
+            }
+            // another runtime of this process (the ROCm runtime of a HIP backend loaded next to Vulkan) acquired the device's VM
+            // with its own render node file: the KFD process is one per process, so the VM is there already and the queue is
+            // created on it. That runtime has no queue on a device it does not use (or support), so the compute state is still ours
+            // to take; our render node file is not needed.
+            close(st.drm_fd);
+            st.drm_fd = -1;
+            st.shared_vm = true;
+            st.where += ", on the VM another runtime of this process acquired";
         }
         st.vm = true;
     }

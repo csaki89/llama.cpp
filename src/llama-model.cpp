@@ -37,6 +37,7 @@
 #include <mutex>
 #include <numeric>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2003,6 +2004,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 ram_park += ggml_nbytes(it.second.tensor); // a GPU weight outside the flex band: its pinned park copy
             }
         }
+        // a tied output (no output weight in the file: the GPU copy of token_embd, a duplicated weight) has a park copy as well
+        if (params.park && n_gpu > (int) hparams.n_layer_all && ml.weights_map.find("output.weight") == ml.weights_map.end()) {
+            const auto it_e = ml.weights_map.find("token_embd.weight");
+            if (it_e != ml.weights_map.end()) {
+                ram_park += ggml_nbytes(it_e->second.tensor);
+            }
+        }
 
         // flex: without room for both RAM copies, drop the host copies (put back from the model file), or the flex band
         if (!flex_off && ram_total > 0) {
@@ -2612,6 +2620,30 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (n_park > 0) {
             LLAMA_LOG_INFO("%s: park: %zu GPU weights in %zu groups have a pinned GPU-format copy (%.2f MiB)\n", __func__,
                 n_park, n_park_groups, n_bytes_park / 1024.0 / 1024.0);
+            // a GPU weight buffer outside the groups stays on the device when parked, and the model cannot move (move_device)
+            std::set<size_t> grouped;
+            for (const auto & [il, fl] : pimpl->flex) {
+                if (fl.buf_idx != SIZE_MAX) {
+                    grouped.insert(fl.buf_idx);
+                }
+                if (fl.buf_idx_exps != SIZE_MAX) {
+                    grouped.insert(fl.buf_idx_exps);
+                }
+            }
+            for (size_t i = 0; i < pimpl->ctxs_bufs.size(); ++i) {
+                if (grouped.count(i)) {
+                    continue;
+                }
+                for (const auto & b : pimpl->ctxs_bufs[i].second) {
+                    ggml_backend_buffer_type_t bt = ggml_backend_buffer_get_type(b.get());
+                    ggml_backend_dev_t dev = ggml_backend_buft_get_device(bt);
+                    if (!ggml_backend_buft_is_host(bt) && dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        const ggml_tensor * t = ggml_get_first_tensor(pimpl->ctxs_bufs[i].first.get());
+                        LLAMA_LOG_WARN("%s: park: a weight buffer on %s has no park copy (%s, %.2f MiB, e.g. %s): it stays on the device when parked, the model cannot move\n",
+                            __func__, ggml_backend_dev_name(dev), ggml_backend_buft_name(bt), ggml_backend_buffer_get_size(b.get()) / 1048576.0, t ? ggml_get_name(t) : "-");
+                    }
+                }
+            }
         }
     }
 

@@ -1355,8 +1355,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // park copies: the other GPU weights (zone 1, the output layer) get a GPU-format copy in the pinned host buffer; parked, the
-        // CPU computes from it, unparked it is the DMA source of the upload
-        if (!flex_cpu_buft && park_copies && !(flags & TENSOR_DUPLICATED) && !files.empty() && !use_mmap) {
+        // CPU computes from it, unparked it is the DMA source of the upload. A duplicated weight too (a tied output: the GPU copy of
+        // token_embd): it has its own GPU tensor, and its data comes from the file by its name like the original's
+        if (!flex_cpu_buft && park_copies && !files.empty() && !use_mmap) {
             auto * dev_w = ggml_backend_buft_get_device(buft);
             if (dev_w && ggml_backend_dev_type(dev_w) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(dev_w) != GGML_BACKEND_DEVICE_TYPE_ACCEL &&
                     !ggml_backend_buft_is_host(buft) && strstr(ggml_backend_buft_name(buft), "Split") == nullptr) {
