@@ -1476,7 +1476,8 @@ bool llama_context::flex_move_layer(int il, bool to_gpu, int part) {
             }
         }
     }
-    if (!model.flex_move(il, to_gpu, flex_test_file, part)) {
+    // (the unpark of a move to another device: the GPU weights from the model file, the host copies are for the old one)
+    if (!model.flex_move(il, to_gpu, flex_test_file || (to_gpu && park_from_file), part)) {
         return false;
     }
     if (sched) {
@@ -5627,6 +5628,7 @@ bool llama_context::park(bool to_park) {
     const int64_t t0 = ggml_time_us();
     size_t w_bytes = 0;
     bool ok = true;
+    bool by_budget = false; // unpark: the flex layers come back with the zone rule
     int64_t t1 = 0, t2 = 0;
     if (to_park) {
         // weights: every group switches to its host storage (park copy, or the CPU twin of a flex layer) and its device buffer is freed
@@ -5643,12 +5645,16 @@ bool llama_context::park(bool to_park) {
         parked = true;
         park_demote_tried = false;
     } else {
-        // weights back from the pinned copies (DMA), the flex layers to their placement before the park (after a move to
-        // another device: from the model file)
-        ok = model.park_move(true, &w_bytes, park_from_file);
+        // weights back from the pinned copies (DMA; after a move to another device: from the model file). With the zones only
+        // the park groups (zone 1, the output) and the K/V of the layers on the device come back here; the flex layers stay off
+        // and the zone rule brings them back below, as far as the measured free memory minus the margin allows (as at the load).
+        // Without the zones the flex layers go back to their placement before the park.
+        by_budget = zones_kv_init > 0 && !model.flex_order().empty();
+        ok = model.park_move(true, &w_bytes, park_from_file, !by_budget);
         t1 = ggml_time_us();
+        auto stay_host = [&](uint32_t il) { return model.flex_whole((int) il) && !model.flex_on_gpu((int) il); };
         for (auto * kv : kvs) {
-            ok = kv->park_kv(false) && ok;
+            ok = kv->park_kv(false, by_budget ? std::function<bool(uint32_t)>(stay_host) : nullptr) && ok;
         }
         t2 = ggml_time_us();
         kv_bytes = 0;
@@ -5664,17 +5670,30 @@ bool llama_context::park(bool to_park) {
     gf_res_prev_active = nullptr;
     zones_kv_gen = 0;
     const int64_t t3 = ggml_time_us();
+    std::string flex_back;
     if (!to_park && zones_kv_init > 0) {
-        // the zones are measured again: the budget follows the free device memory now
+        // the zones are measured again: the budget follows the free device memory now (the compute buffer of the new
+        // scheduler is in it); the flex steps come back while their cost fits the budget, the rest stays on the CPU
         zones_clamp(true, true);
-        zones_put_back();
+        int n_off = 0;
+        for (const auto & [il, exps] : model.flex_order()) {
+            n_off += (exps ? model.flex_exps_off(il) : !model.flex_on_gpu(il)) ? 1 : 0;
+        }
+        const int64_t h0 = zones_headroom;
+        const int n_back = zones_put_back();
+        if (by_budget) {
+            char buf[256];
+            snprintf(buf, sizeof(buf), ", flex steps back %d of %d (%.0f MiB) in %.1f ms, budget %.0f MiB left", n_back, n_off,
+                (h0 - zones_headroom) / 1048576.0, (ggml_time_us() - t3) / 1000.0, zones_headroom / 1048576.0);
+            flex_back = buf;
+        }
     }
     size_t drv1 = 0, sys1 = 0;
     measure(drv1, sys1);
-    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB in %.1f ms, scheduler %.1f ms; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
+    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB in %.1f ms, scheduler %.1f ms%s; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
         __func__, to_park ? "parked" : "unparked", ok ? "" : " (with errors)",
         w_bytes / 1048576.0, (t1 - t0) / 1000.0, t1 > t0 ? w_bytes / 1e3 / (double) (t1 - t0) : 0.0,
-        kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, drv0 / 1048576.0, drv1 / 1048576.0,
+        kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
         sys0 ? std::to_string(sys0 >> 20).c_str() : "-", sys1 ? std::to_string(sys1 >> 20).c_str() : "-");
     zones_log_state(to_park ? "parked" : "unparked");
     return ok;

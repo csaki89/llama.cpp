@@ -267,7 +267,9 @@ public:
 
     // llama_park: the K/V of every layer on a device to the device host buffer (to_host), or back to the buffer type it had there
     // (growable sections again where possible); a full relayout at the current size, the used rows are copied
-    bool park_kv(bool to_host);
+    // stay_host (back only): the model layers whose K/V stays in the host buffer (flex layers still off: their K/V comes back
+    // with the layer, in its flex move)
+    bool park_kv(bool to_host, const std::function<bool(uint32_t il)> & stay_host = nullptr);
 
     // llama_move_device: parked, the K/V goes back to the new device instead of the old one (and the flex layers' K/V moves
     // there); false if a layer is still on the old device

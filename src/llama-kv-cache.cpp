@@ -4001,7 +4001,7 @@ bool llama_kv_cache::move_device(ggml_backend_dev_t from, ggml_backend_dev_t to)
     return true;
 }
 
-bool llama_kv_cache::park_kv(bool to_host) {
+bool llama_kv_cache::park_kv(bool to_host, const std::function<bool(uint32_t il)> & stay_host) {
     if (layers.empty()) {
         return true;
     }
@@ -4030,7 +4030,7 @@ bool llama_kv_cache::park_kv(bool to_host) {
             park_bufts[ikv]      = buft;
             relayout_target[ikv] = host;
             n_moved++;
-        } else if (ikv < park_bufts.size() && park_bufts[ikv]) {
+        } else if (ikv < park_bufts.size() && park_bufts[ikv] && !(stay_host && stay_host(layers[ikv].il))) {
             relayout_target[ikv] = park_bufts[ikv];
             n_moved++;
         }

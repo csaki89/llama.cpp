@@ -997,7 +997,9 @@ struct llama_model {
     // the placement before is kept) or back to it; bytes: the weights moved
     bool park_available() const;
     // from_file (to_gpu only): the GPU weights are read from the model file, not uploaded from the host copies
-    bool park_move(bool to_gpu, size_t * bytes = nullptr, bool from_file = false) const;
+    // flex_back (to_gpu only): the flex layers too go back to their placement before the park; false: only the park groups
+    // (zone 1, the output), the flex layers stay off for the zone rule to bring back within the budget
+    bool park_move(bool to_gpu, size_t * bytes = nullptr, bool from_file = false, bool flex_back = true) const;
     // llama_move_device: the parked model's GPU part goes to another device of the process: the groups' GPU buffer type and
     // the layers' device change, the host copies made for the old device (dual-buffer copies of the CPU layers, park copies,
     // zone 2 host copies) move to the new device's host buffer; false (nothing changed) if a weight is not in a parked group

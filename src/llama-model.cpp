@@ -2774,7 +2774,7 @@ bool llama_model::park_available() const {
     return false;
 }
 
-bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file) const {
+bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool flex_back) const {
     // park: every group (flex layers and park copies) off the device, the placement before it is kept; unpark: back to it
     // (the park copies are host buffers: the upload is a DMA from pinned memory)
     size_t moved = 0;
@@ -2799,6 +2799,9 @@ bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file) const {
                 ok = flex_move_part(il, false, false, false) && ok;
             }
         } else {
+            if (!flex_back && !fl.park_only) {
+                continue; // a flex step: the zone rule brings it back with the measured budget
+            }
             const auto it = pimpl->park_prev.find(il);
             const bool rest = it == pimpl->park_prev.end() || it->second.first;
             const bool exps = it == pimpl->park_prev.end() || it->second.second;
