@@ -3169,6 +3169,17 @@ bool llama_kv_cache::set_dynamic(uint32_t max_size, size_t chunk_bytes) {
         __func__, get_size(), dyn_max, dyn_chunk, dyn_chunk * per_cell / 1024.0 / 1024.0,
         vmm_chunk > 0 ? ", one VMM chunk per section" : "", n_vmm, n_dev, n_dev - n_vmm,
         dyn_vmm_off ? " (LLAMA_KV_NO_VMM)" : (n_vmm < n_dev ? " (no VMM on this backend/device, or flex layers)" : ""));
+    // a device layer without a growable buffer that is not a flex layer: the VMM path is off, said loudly
+    size_t n_flex = 0;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        n_flex += !dyn_vmm[ikv] && layers[ikv].k->buffer && !ggml_backend_buffer_is_host(layers[ikv].k->buffer) &&
+            flex_kv_layers.count(layers[ikv].il) > 0;
+    }
+    if (n_dev > n_vmm + n_flex) {
+        LLAMA_LOG_WARN("%s: %zu device layers without a growable (VMM) K/V buffer, their K/V grows by copy: %s\n", __func__,
+            n_dev - n_vmm - n_flex, dyn_vmm_off ? "LLAMA_KV_NO_VMM is set" :
+            "the backend has no growable buffers, or it refused them (its WARN above says why)");
+    }
     return true;
 }
 

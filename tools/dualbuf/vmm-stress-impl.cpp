@@ -1,6 +1,6 @@
 // VMM stress test of the real implementation: the arena and the growable buffers of ggml-cuda/HIP, through the same backend
 // registry functions the llama.cpp KV cache uses. A GPU page fault kills the process, so every run is a separate process (vmm-stress.sh).
-//   vmm-stress-impl <a|b|c|d|e> [--chunk-mib N] [--target-gib N] [--sections N]
+//   vmm-stress-impl <a|b|c|d|e|f> [--chunk-mib N] [--target-gib N] [--sections N] [--timeout S]
 // The mode is the one of the implementation: GGML_CUDA_VMM_SYNC, GGML_CUDA_VMM_WAIT_MS (GGML_CUDA_VMM_DEBUG must be off: logging delays).
 // Every growth step: all sections grow by one chunk (mapping only), one commit (sync, then its zeroing is the first access, only of
 // the new chunks), then one word per 4 KiB page of the new chunks is written, and one word per page of the whole sections (old
@@ -11,7 +11,7 @@
 //      mapped again on the same addresses of the same arena, and grown again
 //   c  the VRAM almost filled with ordinary buffers first, then growth
 //   d  8 arenas one after the other
-//   e  the KV pattern (with a reservation per chunk on HIP, the default): 96 sections of 32 MiB, 4 MiB each at the start, growing by 768 KiB steps (not on chunk boundaries) to
+//   e  the KV pattern (the default layout: a reservation per chunk on the rocm7 path, one per arena on rocm10): 96 sections of 32 MiB, 4 MiB each at the start, growing by 768 KiB steps (not on chunk boundaries) to
 //      13 MiB, shrunk in place to 4 MiB (ggml_backend_buffer_shrink: the top chunks unmapped, the content below kept; the sysfs
 //      VRAM after it, and a plain allocation of the unmapped size), grown again; then what the KV does on HIP: the content to the
 //      host, the arena freed (the VRAM must come back), a new arena at 4 MiB with the content back, grown again. With a
@@ -19,7 +19,7 @@
 //      whole-section copies and a memset over a chunk boundary must work (the runtime calls are split per reservation)
 //   f  e with one reservation per arena (GGML_CUDA_VMM_RESERVE=range: the layout before)
 // At the end: no arena and no mapped byte may be left (backend counters), and the VRAM must come back (sysfs, polled for 3 s).
-// Env: VMM_BACKEND (path of the backend library, default /usr/lib/ollama/rocm_v7_2/libggml-hip.so if it exists),
+// Env: VMM_BACKEND (path of the backend library, default /usr/lib/ollama/rocm_v7_2 or rocm_v10/libggml-hip.so if it exists),
 //      VMM_IMPL_SIM=1 (simulated growable buffers, to test this program on a backend without VMM)
 
 #include "ggml.h"
@@ -36,6 +36,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 static const size_t MiB  = 1ull << 20;
 static const size_t PAGE = 4096;
@@ -294,9 +301,43 @@ static void remap_same(arena & a, std::vector<section> & secs, size_t size) {
     mark_and_check(secs, std::vector<size_t>(secs.size(), 0));
 }
 
+// --timeout S: after S seconds the run stops (exit 124); on Linux the system call the main thread waits in is printed (with
+// GGML_CUDA_VMM_DEBUG=1 the backend logs every runtime call after it returns, so the call that did not return is the next one)
+static void start_watchdog(int seconds) {
+    if (seconds <= 0) {
+        return;
+    }
+#if defined(__linux__)
+    const long tid = syscall(SYS_gettid);
+#endif
+    std::thread([=]() {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
+        printf("\nTIMEOUT after %d s\n", seconds);
+#if defined(__linux__)
+        const std::string task = "/proc/self/task/" + std::to_string(tid);
+        std::string wchan, sc;
+        std::getline(std::ifstream(task + "/wchan"), wchan);
+        std::getline(std::ifstream(task + "/syscall"), sc);
+        printf("  main thread: wait channel \"%s\", system call \"%s\"\n", wchan.c_str(), sc.c_str());
+        long nr = -1;
+        char fd_s[32] = {}, req_s[32] = {};
+        if (sscanf(sc.c_str(), "%ld %31s %31s", &nr, fd_s, req_s) == 3 && nr == SYS_ioctl) {
+            const long fd = strtol(fd_s, nullptr, 16);
+            const unsigned long req = strtoul(req_s, nullptr, 16);
+            char link[256] = {};
+            const ssize_t n = readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), link, sizeof(link) - 1);
+            printf("  ioctl on fd %ld (%s), request 0x%lx%s\n", fd, n > 0 ? link : "?", req,
+                (req & 0xffff) == 0x64ca ? ": DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT (ROCm/rocm-systems#9820)" : "");
+        }
+#endif
+        fflush(stdout);
+        _exit(124);
+    }).detach();
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2 || strlen(argv[1]) != 1 || argv[1][0] < 'a' || argv[1][0] > 'f') {
-        printf("usage: %s <a|b|c|d|e|f> [--chunk-mib N] [--target-gib N] [--sections N]\n", argv[0]);
+        printf("usage: %s <a|b|c|d|e|f> [--chunk-mib N] [--target-gib N] [--sections N] [--timeout S]\n", argv[0]);
         return 2;
     }
     const char cs = argv[1][0];
@@ -317,6 +358,7 @@ int main(int argc, char ** argv) {
         if (a == "--chunk-mib") { chunk = (size_t) atoi(argv[i + 1])*MiB; }
         else if (a == "--target-gib") { target = (size_t) atoi(argv[i + 1]) << 30; }
         else if (a == "--sections") { n_secs = atoi(argv[i + 1]); }
+        else if (a == "--timeout") { start_watchdog(atoi(argv[i + 1])); }
         else { printf("unknown option %s\n", a.c_str()); return 2; }
     }
 
@@ -324,8 +366,10 @@ int main(int argc, char ** argv) {
         n_secs = 96; // the KV pattern (case e)
     }
     std::string path = getenv("VMM_BACKEND") ? getenv("VMM_BACKEND") : "";
-    if (path.empty() && std::ifstream("/usr/lib/ollama/rocm_v7_2/libggml-hip.so").good()) {
-        path = "/usr/lib/ollama/rocm_v7_2/libggml-hip.so";
+    for (const char * p : { "/usr/lib/ollama/rocm_v7_2/libggml-hip.so", "/usr/lib/ollama/rocm_v10/libggml-hip.so" }) {
+        if (path.empty() && std::ifstream(p).good()) {
+            path = p;
+        }
     }
     ggml_backend_reg_t reg = nullptr;
     if (!path.empty()) {
