@@ -417,6 +417,21 @@ private:
     bool park_op_offload = true; // cparams.op_offload before the park
     bool park_demote_tried = false; // the demote of this park was tried (once, at the first decode while parked)
 
+    // the placement check after an unpark (docs/DECISIONS.md 54): every weight of a group on the device in a device buffer of
+    // its buffer type, its data inside that buffer and (CUDA/HIP) in device memory per the runtime, no host offload source
+    // left for it in the scheduler, the K/V on the device in device memory; logs one line, a WARN with the first problem
+    void placement_check(const char * when);
+    // a placement change (flex move, park, unpark, move) counts here; the graph records the count it was built at, a reused
+    // graph from before a change is built again
+    uint64_t placement_gen       = 1;
+    uint64_t graph_placement_gen = 0;
+    bool     placement_checked   = false; // the check before the first park (at the first single-token decode) was done
+    // the synchronous split profile of the next single-token graphs (LLAMA_PARK_PROFILE, default 3: the warmup or the first one is not typical): after the load (the
+    // reference) and after each unpark
+    int         park_profile_n    = 3;
+    int         park_profile_left = 0;
+    const char * park_profile_tag = "";
+
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)
     bool     zones_reserve(uint32_t n_tokens);
@@ -465,6 +480,7 @@ private:
     int64_t  zones_step_cost(int il, bool exps) const;
     bool     zones_take();
     int      zones_put_back();
+    bool     zones_measure(int64_t & real); // the measured free device memory minus the margin (driver / sysfs, the lower)
     // the KV size to shrink to: the largest one, not below n_min, that lets the most flex steps that are off come back (the size: none)
     uint32_t zones_shrink_target(uint32_t n_min) const;
     // after a scheduler reservation: the change of the device compute buffer is booked

@@ -7541,8 +7541,39 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// where the runtime places a pointer: 1 memory of the device `dev` (device or managed memory), 0 somewhere else (host memory,
+// another device), -1 unknown (the runtime does not know the address, e.g. a VMM mapping on some runtimes). A diagnostic of the
+// dual-buffer fork: a weight back on the device whose data still points to its host copy (docs/DECISIONS.md 54)
+static int ggml_backend_cuda_ptr_on_device(ggml_backend_dev_t dev, const void * ptr) {
+    const ggml_backend_cuda_device_context * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+#if defined(GGML_USE_HIP)
+    hipPointerAttribute_t attr;
+    if (hipPointerGetAttributes(&attr, ptr) != hipSuccess) {
+        (void) hipGetLastError();
+        return -1;
+    }
+    const bool on_dev = attr.type == hipMemoryTypeDevice || attr.type == hipMemoryTypeManaged;
+    return on_dev && attr.device == ctx->device ? 1 : 0;
+#elif !defined(GGML_USE_MUSA)
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return -1;
+    }
+    const bool on_dev = attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+    return on_dev && attr.device == ctx->device ? 1 : 0;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(ptr);
+    return -1;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_ptr_on_device") == 0) {
+        return (void *)ggml_backend_cuda_ptr_on_device;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

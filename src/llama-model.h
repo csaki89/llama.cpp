@@ -987,6 +987,16 @@ struct llama_model {
     size_t flex_layer_bytes(int il, int part = LLAMA_FLEX_ALL) const; // the layer's weights in its GPU buffer
     // (model tensor, original-format host copy while its part is off, else NULL), registered with the scheduler
     std::vector<std::pair<struct ggml_tensor *, struct ggml_tensor *>> flex_host_alts(int il) const;
+    // every weight of the flex layers and the park groups with its group's placement, for the placement check after an unpark
+    struct flex_weight {
+        const struct ggml_tensor * w;      // the model tensor
+        const struct ggml_tensor * twin;   // the other storage (CPU twin or park copy) while on the device, else NULL
+        const struct ggml_tensor * host;   // the original-format host copy, or NULL
+        ggml_backend_buffer_type_t buft;   // the device buffer type of the group
+        int  layer;                        // the group key (a layer, or a park group)
+        bool on_gpu;                       // the group is on the device
+    };
+    std::vector<flex_weight> flex_weights() const;
     // the move steps (layer, experts of a whole layer) in take order, put back in reverse
     std::vector<std::pair<int, bool>> flex_order() const;
     // next step to take (to_gpu = false) or put back, -1 if none; exps: the step is the experts of a whole layer

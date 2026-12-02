@@ -2742,6 +2742,20 @@ std::vector<std::pair<ggml_tensor *, ggml_tensor *>> llama_model::flex_host_alts
     return res;
 }
 
+std::vector<llama_model::flex_weight> llama_model::flex_weights() const {
+    std::vector<flex_weight> res;
+    for (const auto & [il, fl] : pimpl->flex) {
+        if (fl.buf_idx == SIZE_MAX) {
+            continue;
+        }
+        for (const auto & p : fl.pairs) {
+            const bool on = p.exps ? fl.exps_on_gpu : fl.on_gpu;
+            res.push_back({ p.gpu, on ? p.cpu : nullptr, p.host, p.buft, il, on });
+        }
+    }
+    return res;
+}
+
 size_t llama_model::flex_layer_bytes(int il, int part) const {
     size_t res = 0;
     auto it = pimpl->flex.find(il);

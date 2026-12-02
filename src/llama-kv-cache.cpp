@@ -3348,6 +3348,18 @@ size_t llama_kv_cache::layer_bytes(int32_t il) const {
     return (layer.k ? ggml_nbytes(layer.k) : 0) + (layer.v ? ggml_nbytes(layer.v) : 0);
 }
 
+std::vector<std::pair<int32_t, const ggml_tensor *>> llama_kv_cache::layer_tensors() const {
+    std::vector<std::pair<int32_t, const ggml_tensor *>> res;
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * t : { layer.k, layer.v }) {
+            if (t) {
+                res.emplace_back((int32_t) layer.il, t);
+            }
+        }
+    }
+    return res;
+}
+
 bool llama_kv_cache::resize(uint32_t n) {
     return relayout(n, false);
 }

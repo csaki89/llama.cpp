@@ -298,6 +298,8 @@ public:
     // bytes of one cell over the layers (only those whose K/V is in device memory if device_only), and of one layer at the current size
     size_t cell_bytes(bool device_only) const;
     size_t layer_bytes(int32_t il) const;
+    // the K and V tensors of every layer with its model layer index (the placement check after an unpark)
+    std::vector<std::pair<int32_t, const ggml_tensor *>> layer_tensors() const;
 
 private:
     uint32_t dyn_max   = 0;

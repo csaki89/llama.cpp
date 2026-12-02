@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -1244,6 +1245,10 @@ struct ggml_backend_sched {
     // weight -> alternative copy used when an op is offloaded (see ggml_backend_sched_set_weight_alt)
     std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> * weight_alt;
 
+    // synchronous split timing of the next profile_n graph computes (ggml_backend_sched_set_profile)
+    int  profile_n;
+    char profile_tag[64];
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -2176,10 +2181,67 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     static int64_t t_copy[GGML_SCHED_MAX_BACKENDS], t_comp[GGML_SCHED_MAX_BACKENDS], t_wait[GGML_SCHED_MAX_BACKENDS];
     static int64_t n_graphs = 0, n_splits_acc = 0;
 
+    // ggml_backend_sched_set_profile: every split timed synchronously, its weights checked
+    const bool profile = sched->profile_n > 0 && !sched->callback_eval;
+    struct split_prof { int id; int64_t copy_us, comp_us; size_t in_bytes; };
+    std::vector<split_prof> prof;
+    int64_t p_copy[GGML_SCHED_MAX_BACKENDS] = {0}, p_comp[GGML_SCHED_MAX_BACKENDS] = {0};
+    size_t  p_in[GGML_SCHED_MAX_BACKENDS] = {0};
+    int     p_n[GGML_SCHED_MAX_BACKENDS] = {0};
+    int     n_host_weights = 0, n_stale = 0;
+    size_t  host_weight_bytes = 0;
+    std::string first_bad;
+    const int64_t p_t0 = profile ? ggml_time_us() : 0;
+    if (profile) {
+        prof.reserve(sched->n_splits);
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_synchronize(sched->backends[b]);
+        }
+    }
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        if (profile) {
+            // the weights a device split reads: in a host buffer (a device computing from host memory), or a data pointer
+            // outside its buffer (a tensor whose storage moved without it)
+            const bool cpu_split = split_backend_id == sched->n_backends - 1;
+            for (int j = 0; j < split->graph.n_nodes; j++) {
+                const struct ggml_tensor * node = split->graph.nodes[j];
+                for (int s = 0; s < GGML_MAX_SRC; s++) {
+                    const struct ggml_tensor * src = node->src[s];
+                    const struct ggml_tensor * w = src && src->view_src ? src->view_src : src;
+                    if (!w || !w->buffer || w->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                        continue;
+                    }
+                    const char * why = nullptr;
+                    if (!cpu_split && ggml_backend_buffer_is_host(w->buffer) &&
+                        !ggml_backend_supports_buft(split_backend, w->buffer->buft)) {
+                        why = "a host buffer read by a device split";
+                        n_host_weights++;
+                        host_weight_bytes += ggml_nbytes(w);
+                    } else if (!ggml_backend_buffer_is_multi_buffer(w->buffer)) {
+                        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(w->buffer);
+                        const uint8_t * d    = (const uint8_t *) w->data;
+                        const size_t    size = ggml_backend_buffer_get_size(w->buffer);
+                        if (base && (d < base || d + ggml_nbytes(w) > base + size)) {
+                            why = "data outside its buffer";
+                            n_stale++;
+                        }
+                    }
+                    if (why && first_bad.empty()) {
+                        first_bad = std::string(w->name) + " (" + why + ", buffer " + ggml_backend_buffer_name(w->buffer) +
+                            ", split " + std::to_string(split_id) + " on " + ggml_backend_name(split_backend) + ")";
+                    }
+                }
+            }
+            for (int b = 0; b < sched->n_backends; b++) {
+                ggml_backend_synchronize(sched->backends[b]);
+            }
+        }
+        const int64_t pt0 = profile ? ggml_time_us() : 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2209,6 +2271,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (timing) {
             t_copy[split_backend_id] += tc1 - tc0;
         }
+        int64_t pt1 = 0;
+        if (profile) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                ggml_backend_synchronize(sched->backends[b]);
+            }
+            pt1 = ggml_time_us();
+        }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2216,6 +2285,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             if (timing) {
                 t_comp[split_backend_id] += ggml_time_us() - tc1;
+            }
+            if (profile) {
+                ggml_backend_synchronize(split_backend);
+                const int64_t pt2 = ggml_time_us();
+                size_t in_bytes = 0;
+                for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                    in_bytes += ggml_nbytes(split->inputs[input_id]);
+                }
+                prof.push_back({ split_id, pt1 - pt0, pt2 - pt1, in_bytes });
+                p_copy[split_backend_id] += pt1 - pt0;
+                p_comp[split_backend_id] += pt2 - pt1;
+                p_in[split_backend_id]   += in_bytes;
+                p_n[split_backend_id]++;
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
@@ -2274,6 +2356,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 t_copy[b] = t_comp[b] = t_wait[b] = 0;
             }
             n_splits_acc = 0;
+        }
+    }
+
+    if (profile) {
+        sched->profile_n--;
+        const char * tag = sched->profile_tag;
+        GGML_LOG_INFO("%s: %sprofile: %d splits, %d nodes, %.2f ms (each split synchronously)\n", __func__, tag, sched->n_splits,
+            sched->graph.n_nodes, (ggml_time_us() - p_t0) / 1000.0);
+        for (int b = 0; b < sched->n_backends; b++) {
+            if (p_n[b] > 0) {
+                GGML_LOG_INFO("%s: %sprofile: %s: %d splits, compute %.2f ms, input copies %.2f ms (%.2f MiB)\n", __func__, tag,
+                    ggml_backend_name(sched->backends[b]), p_n[b], p_comp[b] / 1000.0, p_copy[b] / 1000.0, p_in[b] / 1048576.0);
+            }
+        }
+        std::sort(prof.begin(), prof.end(), [](const split_prof & a, const split_prof & b) {
+            return a.copy_us + a.comp_us > b.copy_us + b.comp_us;
+        });
+        for (size_t i = 0; i < prof.size() && i < 3; i++) {
+            const struct ggml_backend_sched_split * split = &splits[prof[i].id];
+            const struct ggml_tensor * n0 = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+            GGML_LOG_INFO("%s: %sprofile: slowest split %d on %s: compute %.2f ms, input copies %.2f ms (%.2f MiB, %d inputs), %d nodes from %s (%s)\n",
+                __func__, tag, prof[i].id, ggml_backend_name(sched->backends[split->backend_id]), prof[i].comp_us / 1000.0,
+                prof[i].copy_us / 1000.0, prof[i].in_bytes / 1048576.0, split->n_inputs, split->graph.n_nodes,
+                n0 ? n0->name : "-", n0 ? ggml_op_desc(n0) : "-");
+        }
+        if (n_host_weights > 0 || n_stale > 0) {
+            GGML_LOG_WARN("%s: %sprofile: %d weight reads of a device split from a host buffer (%.2f MiB), %d weights with the data outside their buffer; first: %s\n",
+                __func__, tag, n_host_weights, host_weight_bytes / 1048576.0, n_stale, first_bad.c_str());
         }
     }
 
@@ -2556,6 +2666,21 @@ void ggml_backend_sched_set_weight_alt(ggml_backend_sched_t sched, struct ggml_t
         sched->weight_alt = new std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *>();
     }
     (*sched->weight_alt)[weight] = alt;
+}
+
+struct ggml_tensor * ggml_backend_sched_get_weight_alt(ggml_backend_sched_t sched, const struct ggml_tensor * weight) {
+    GGML_ASSERT(sched);
+    if (!sched->weight_alt) {
+        return NULL;
+    }
+    auto it = sched->weight_alt->find(weight);
+    return it != sched->weight_alt->end() ? it->second : NULL;
+}
+
+void ggml_backend_sched_set_profile(ggml_backend_sched_t sched, int n, const char * tag) {
+    GGML_ASSERT(sched);
+    sched->profile_n = n > 0 ? n : 0;
+    snprintf(sched->profile_tag, sizeof(sched->profile_tag), "%s", tag ? tag : "");
 }
 
 ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node) {

@@ -373,6 +373,13 @@ extern "C" {
     // Register `alt` as an alternative copy of the weight `weight` (e.g. the original-format copy of a repacked
     // weight, held in a host buffer). When an op using `weight` is offloaded to another backend, `alt` is used instead.
     GGML_API void                 ggml_backend_sched_set_weight_alt(ggml_backend_sched_t sched, struct ggml_tensor * weight, struct ggml_tensor * alt);
+    // The alternative copy registered for `weight`, or NULL
+    GGML_API struct ggml_tensor * ggml_backend_sched_get_weight_alt(ggml_backend_sched_t sched, const struct ggml_tensor * weight);
+
+    // Time the splits of the next `n` graph computes, each split synchronously (its input copies and its compute apart), and
+    // log a summary per backend and the slowest splits, prefixed with `tag`. A diagnostic: the synchronous timing removes the
+    // overlap of the backends for those graphs. n = 0 stops it.
+    GGML_API void                 ggml_backend_sched_set_profile(ggml_backend_sched_t sched, int n, const char * tag);
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);

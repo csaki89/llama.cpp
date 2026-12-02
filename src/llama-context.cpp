@@ -286,6 +286,14 @@ llama_context::llama_context(
         const char * env_legacy = getenv("LLAMA_FLEX_TEST_COPY_LEGACY");
         flex_test_copy_legacy = env_legacy && atoi(env_legacy) != 0;
     }
+    // the split profile of the first single-token graphs after the load and after each unpark (a parkable model only)
+    if (const char * env = getenv("LLAMA_PARK_PROFILE")) {
+        park_profile_n = std::max(0, atoi(env));
+    }
+    if (model.park_available()) {
+        park_profile_left = park_profile_n;
+        park_profile_tag  = "after the load: ";
+    }
 
     const auto & hparams = model.hparams;
 
@@ -984,15 +992,57 @@ int llama_context::zones_put_back() {
     }
     int n = 0;
     bool exps = false;
+    // the device as the driver (and the kernel) measures it before each step: a step that takes more than its booked cost
+    // (allocation granularity, driver overhead) lowers the budget, so the steps do not eat the margin (docs/DECISIONS.md 54)
+    int64_t real = 0, shortfall = 0;
     for (int il = model.flex_next(true, &exps); il >= 0; il = model.flex_next(true, &exps)) {
         const int64_t cost = zones_step_cost(il, exps);
+        if (zones_measure(real) && real < zones_headroom) {
+            shortfall += zones_headroom - real;
+            zones_headroom = real;
+        }
         if (cost > zones_headroom || !flex_move_layer(il, true, exps ? LLAMA_FLEX_EXPS : LLAMA_FLEX_REST)) {
             break;
         }
         zones_headroom -= cost;
         n++;
     }
+    // the last step may still take the device below the margin: it goes off again
+    int n_off = 0;
+    while (n > 0 && zones_measure(real) && real < 0) {
+        shortfall += std::max<int64_t>(0, zones_headroom - real);
+        zones_headroom = std::min(zones_headroom, real);
+        if (!zones_take()) {
+            break;
+        }
+        n--;
+        n_off++;
+    }
+    if (n_off > 0 || shortfall >= ((int64_t) 1 << 20)) {
+        LLAMA_LOG_INFO("%s: zones: the steps took %.0f MiB more device memory than booked (measured free memory); %d steps off again for the margin, budget %.0f MiB\n",
+            __func__, shortfall / 1048576.0, n_off, zones_headroom / 1048576.0);
+    }
     return n;
+}
+
+bool llama_context::zones_measure(int64_t & real) {
+    // the free device memory minus the margin, the lower of the driver and the kernel figure; false when nothing measures it
+    // (or the test aid fixes the budget)
+    ggml_backend_dev_t dev = zones_dev();
+    if (!dev || getenv("LLAMA_ZONES_HEADROOM_MIB")) {
+        return false;
+    }
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+    size_t sys_free = 0;
+    const bool sys = zones_sysfs_free(dev_total, sys_free);
+    const bool drv = zones_mem_measured(dev);
+    if (!drv && !sys) {
+        return false;
+    }
+    const size_t free_real = sys ? (drv ? std::min(dev_free, sys_free) : sys_free) : dev_free;
+    real = (int64_t) free_real - (int64_t) zones_vram_margin;
+    return true;
 }
 
 uint32_t llama_context::zones_shrink_target(uint32_t n_min) const {
@@ -1480,6 +1530,7 @@ bool llama_context::flex_move_layer(int il, bool to_gpu, int part) {
     if (!model.flex_move(il, to_gpu, flex_test_file || (to_gpu && park_from_file), part)) {
         return false;
     }
+    placement_gen++;
     if (sched) {
         flex_set_alts(il);
     }
@@ -2412,7 +2463,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // a graph from before a placement change (flex move, park, unpark) is not reused: its splits were planned for the old
+    // placement (the moves reset gf_res_prev_active; this is the check that they did)
+    const bool reuse = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+    if (reuse && graph_placement_gen != placement_gen) {
+        LLAMA_LOG_WARN("%s: the previous graph was built before the last placement change (placement %" PRIu64 ", graph %" PRIu64 "), it is built again\n",
+            __func__, placement_gen, graph_placement_gen);
+    }
+    if (reuse && graph_placement_gen == placement_gen) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2448,7 +2506,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        gf_res_prev_active  = res;
+        graph_placement_gen = placement_gen;
+    }
+
+    // the placement check once before the first park (the reference for the one after each unpark), then the split profile
+    // of the first single-token graphs after the load and after an unpark
+    if (!placement_checked && ubatch.n_tokens == 1 && !parked && model.park_available()) {
+        placement_checked = true;
+        placement_check("before the first park");
+    }
+    if (park_profile_left > 0 && ubatch.n_tokens == 1) {
+        park_profile_left--;
+        ggml_backend_sched_set_profile(sched.get(), 1, park_profile_tag);
     }
 
     // set the input data for the input tensors
@@ -5578,6 +5648,7 @@ size_t llama_context::park_drop_demoted() {
     if (freed > 0) {
         sched_need_reserve = true;
         gf_res_prev_active = nullptr;
+        placement_gen++;
     }
     return freed;
 }
@@ -5668,6 +5739,7 @@ bool llama_context::park(bool to_park) {
     sched_need_reserve = true;
     sched_reserve();
     gf_res_prev_active = nullptr;
+    placement_gen++;
     zones_kv_gen = 0;
     const int64_t t3 = ggml_time_us();
     std::string flex_back;
@@ -5696,7 +5768,129 @@ bool llama_context::park(bool to_park) {
         kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
         sys0 ? std::to_string(sys0 >> 20).c_str() : "-", sys1 ? std::to_string(sys1 >> 20).c_str() : "-");
     zones_log_state(to_park ? "parked" : "unparked");
+    if (!to_park) {
+        placement_check("after the unpark");
+        park_profile_left = park_profile_n;
+        park_profile_tag  = "after the unpark: ";
+    }
     return ok;
+}
+
+void llama_context::placement_check(const char * when) {
+    const int64_t t0 = ggml_time_us();
+    typedef int (*ptr_on_device_t)(ggml_backend_dev_t, const void *);
+    // the runtime's view of an address (CUDA/HIP): 1 device memory, 0 elsewhere, -1 unknown or no such query
+    auto ptr_kind = [](ggml_backend_buffer_t buf, const void * ptr) {
+        ggml_backend_dev_t dev = buf ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf)) : nullptr;
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto fn = reg ? (ptr_on_device_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_ptr_on_device") : nullptr;
+        return fn ? fn(dev, ptr) : -1;
+    };
+    // the data inside its buffer (a buffer without a base, e.g. a multi buffer, has no single range)
+    auto in_buffer = [](const ggml_tensor * t) {
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(t->buffer);
+        const uint8_t * d    = (const uint8_t *) t->data;
+        return !base || (d >= base && d + ggml_nbytes(t) <= base + ggml_backend_buffer_get_size(t->buffer));
+    };
+    int n_dev = 0, n_off = 0, n_bad = 0, n_rt_dev = 0, n_rt_unknown = 0, n_kv = 0;
+    size_t dev_bytes = 0;
+    std::string first;
+    auto bad = [&](const ggml_tensor * t, const std::string & why) {
+        if (n_bad++ == 0) {
+            first = std::string(t->name) + ": " + why;
+        }
+    };
+    auto check_device = [&](const ggml_tensor * t) {
+        if (!t->buffer || !t->data) {
+            bad(t, "no storage");
+            return false;
+        }
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            bad(t, std::string("in the host buffer ") + ggml_backend_buffer_name(t->buffer));
+            return false;
+        }
+        if (!in_buffer(t)) {
+            bad(t, "the data outside its buffer");
+            return false;
+        }
+        const int k = ptr_kind(t->buffer, t->data);
+        if (k == 0) {
+            bad(t, "the runtime places its data outside the device memory");
+            return false;
+        }
+        (k > 0 ? n_rt_dev : n_rt_unknown)++;
+        return true;
+    };
+    for (const auto & fw : model.flex_weights()) {
+        const ggml_tensor * w = fw.w;
+        if (!fw.on_gpu) {
+            n_off++;
+            if (w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
+                bad(w, std::string("off the device, but in the device buffer ") + ggml_backend_buffer_name(w->buffer));
+            }
+            continue;
+        }
+        n_dev++;
+        dev_bytes += ggml_nbytes(w);
+        if (!check_device(w)) {
+            continue;
+        }
+        if (ggml_backend_buffer_get_type(w->buffer) != fw.buft) {
+            bad(w, std::string("in the buffer type ") + ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)) + ", not " +
+                ggml_backend_buft_name(fw.buft));
+        } else if ((fw.twin && fw.twin->data == w->data) || (fw.host && fw.host->data == w->data)) {
+            bad(w, "the data is its host copy");
+        } else if (sched && ggml_backend_sched_get_weight_alt(sched.get(), w) != nullptr) {
+            bad(w, "the scheduler still has its host copy as the offload source");
+        }
+    }
+    const auto parts = zones_parts(memory.get());
+    std::vector<llama_kv_cache *> kvs;
+    if (parts.kv) {
+        kvs.push_back(parts.kv);
+    }
+    for (const auto & [name, part] : parts.fixed) {
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(part)) {
+            kvs.push_back(kv);
+        }
+    }
+    for (auto * kv : kvs) {
+        for (const auto & [il, t] : kv->layer_tensors()) {
+            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+                n_kv++;
+                check_device(t);
+            }
+        }
+    }
+    const bool graph_old = gf_res_prev_active != nullptr && graph_placement_gen != placement_gen;
+    // the device round trip: a 4-byte read of a device weight (a copy and the wait for its completion), 9 times; a slow
+    // completion wait costs this at every device-to-CPU change of a graph
+    std::string rt = "-";
+    for (const auto & fw : model.flex_weights()) {
+        if (!fw.on_gpu || !fw.w->buffer || ggml_backend_buffer_is_host(fw.w->buffer)) {
+            continue;
+        }
+        std::vector<int64_t> us;
+        uint8_t tmp[4];
+        for (int i = 0; i < 9; ++i) {
+            const int64_t r0 = ggml_time_us();
+            ggml_backend_tensor_get(fw.w, tmp, 0, std::min<size_t>(sizeof(tmp), ggml_nbytes(fw.w)));
+            us.push_back(ggml_time_us() - r0);
+        }
+        std::sort(us.begin(), us.end());
+        rt = format("median %.3f ms, max %.3f ms", us[4] / 1000.0, us.back() / 1000.0);
+        break;
+    }
+    const std::string summary = format("%d weights of the groups on the device (%.0f MiB), %d off; %d K/V tensors on the device; "
+        "runtime pointer check: %d in device memory, %d unknown; graph %s; device round trip (4-byte read) %s; %.1f ms", n_dev,
+        dev_bytes / 1048576.0, n_off, n_kv, n_rt_dev, n_rt_unknown,
+        graph_old ? "from before the change (it is built again)" : "built at the next decode", rt.c_str(),
+        (ggml_time_us() - t0) / 1000.0);
+    if (n_bad > 0) {
+        LLAMA_LOG_WARN("%s: placement check %s: %d problems, first: %s; %s\n", __func__, when, n_bad, first.c_str(), summary.c_str());
+    } else {
+        LLAMA_LOG_INFO("%s: placement check %s: OK: %s\n", __func__, when, summary.c_str());
+    }
 }
 
 ggml_backend_dev_t llama_context::active_device() const {
