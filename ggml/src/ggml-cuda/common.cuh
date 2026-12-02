@@ -1219,6 +1219,8 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+    // dual-buffer fork: the device memory the pool holds (ggml_backend_get_state)
+    virtual size_t held_bytes() const { return 0; }
 };
 
 template<typename T>
@@ -1470,6 +1472,12 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
 
     int curr_stream_no = 0;
+
+    // dual-buffer fork: what the context did since the last ggml_backend_get_state (CUDA graph and pool activity)
+    struct state_counters {
+        int64_t graph_replay = 0, graph_capture = 0, graph_direct = 0, graph_instantiate = 0, graph_update = 0, graph_update_fail = 0;
+        int64_t pool_malloc = 0, pool_malloc_bytes = 0, pool_flush = 0, pool_free = 0;
+    } counters;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

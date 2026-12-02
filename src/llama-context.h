@@ -432,6 +432,33 @@ private:
     int         park_profile_left = 0;
     const char * park_profile_tag = "";
 
+    // the runtime state against the fresh load (docs/DECISIONS.md 55): the context, the backends (streams, pool, CUDA graphs),
+    // the GPU (amdgpu power profile and clocks, KFD queues and evictions) and the CPU, as key/value pairs. An idle snapshot
+    // with the placement check, and a generation window of park_watch_n single-token graphs after the profile (time per
+    // graph, the backend and CPU activity per graph); the ones after the load are the reference, after an unpark the
+    // differences are logged
+    using state_kv = std::vector<std::pair<std::string, std::string>>;
+    state_kv state_snapshot(int n_graphs);
+    void     state_check(const char * when, bool gen, bool ref, int n_graphs = 0, double ms_per_graph = 0.0);
+    void     park_watch_step(uint32_t n_tokens);
+    state_kv state_ref_idle;
+    state_kv state_ref_gen;
+    int      park_watch_n      = 16;
+    int      park_watch_phase  = 0; // 1: the profile runs, 2: the window counts graphs
+    int      park_watch_count  = 0;
+    int64_t  park_watch_t0     = 0;
+    int64_t  park_watch_tlast  = 0;
+    bool     park_watch_ref    = false; // this window is the reference (after the load)
+    std::string park_watch_tag;
+    int64_t  state_cpu_us      = 0; // the process CPU time, involuntary context switches, KFD eviction time at the last snapshot
+    int64_t  state_nivcsw      = 0;
+    int64_t  state_evicted_ms  = -1;
+
+    // the unpark brings a new backend for the model's device (new streams and runtime queues, an empty pool and CUDA graph
+    // cache), as a load does (LLAMA_PARK_RENEW_BACKEND=0: the old one stays); false with the reason when it stays
+    bool backend_renew(ggml_backend_dev_t dev, std::string & why);
+    bool park_renew_backend = true;
+
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)
     bool     zones_reserve(uint32_t n_tokens);

@@ -554,6 +554,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
             invalidate_cuda_graphs();
+            ctx.counters.pool_flush++;
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
@@ -562,6 +563,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        ctx.counters.pool_malloc++;
+        ctx.counters.pool_malloc_bytes += (int64_t) look_ahead_size;
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -583,6 +586,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
         invalidate_cuda_graphs();
+        ctx.counters.pool_free++;
+    }
+
+    size_t held_bytes() const override {
+        return pool_size;
     }
 };
 
@@ -733,6 +741,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
         // all deallocations must be in reverse order of the allocations
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
+    }
+
+    size_t held_bytes() const override {
+        return pool_size;
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -4100,7 +4112,8 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGraph_t cuda_graph) {
+// returns false when the executable could not be updated and was instantiated again
+static bool ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGraph_t cuda_graph) {
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -4121,9 +4134,10 @@ static void ggml_cuda_graph_update_executable(cudaGraphExec_t & instance, cudaGr
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&instance, cuda_graph, nullptr, nullptr, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        return false;
     }
+    GGML_ASSERT(stat == cudaSuccess);
+    return true;
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -4141,11 +4155,15 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph);
+        cuda_ctx->counters.graph_update++;
+        if (!ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph)) {
+            cuda_ctx->counters.graph_update_fail++;
+        }
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back(nullptr);
         CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0));
+        cuda_ctx->counters.graph_instantiate++;
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
@@ -6185,6 +6203,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (use_cuda_graph) {
+        cuda_graph_update_required ? cuda_ctx->counters.graph_capture++ : cuda_ctx->counters.graph_replay++;
+    } else {
+        cuda_ctx->counters.graph_direct++;
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -7569,10 +7593,47 @@ static int ggml_backend_cuda_ptr_on_device(ggml_backend_dev_t dev, const void * 
 #endif
 }
 
+// the runtime state of a backend as "key=value;..." (streams, pool, CUDA graphs; keys with n_: counts since the last call, which
+// resets them). A diagnostic of the dual-buffer fork: the state after an unpark against the one after the load (DECISIONS.md 55)
+static int ggml_backend_cuda_get_state(ggml_backend_t backend, char * buf, size_t size) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !buf || size == 0) {
+        return 0;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    int n_streams = 0;
+    size_t pool_bytes = 0;
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        n_streams  += ctx->streams[ctx->device][s] != nullptr;
+        pool_bytes += ctx->pools[ctx->device][s] ? ctx->pools[ctx->device][s]->held_bytes() : 0;
+    }
+    int n_graphs = 0, n_instances = 0, n_warm = 0;
+#ifdef USE_CUDA_GRAPH
+    for (const auto & [key, graph] : ctx->cuda_graphs) {
+        n_graphs++;
+        n_instances += (int) graph->instances.size();
+        n_warm      += graph->warmup_complete;
+    }
+#endif // USE_CUDA_GRAPH
+    auto & c = ctx->counters;
+    const int n = snprintf(buf, size,
+        "streams=%d;pool_mib=%.1f;graphs=%d;graph_instances=%d;graphs_warm=%d;"
+        "n_graph_replay=%lld;n_graph_capture=%lld;n_graph_direct=%lld;n_graph_instantiate=%lld;n_graph_update=%lld;"
+        "n_graph_update_fail=%lld;n_pool_malloc=%lld;n_pool_malloc_mib=%.1f;n_pool_flush=%lld;n_pool_free=%lld",
+        n_streams, pool_bytes / 1048576.0, n_graphs, n_instances, n_warm,
+        (long long) c.graph_replay, (long long) c.graph_capture, (long long) c.graph_direct, (long long) c.graph_instantiate,
+        (long long) c.graph_update, (long long) c.graph_update_fail, (long long) c.pool_malloc, c.pool_malloc_bytes / 1048576.0,
+        (long long) c.pool_flush, (long long) c.pool_free);
+    c = {};
+    return n;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_dev_ptr_on_device") == 0) {
         return (void *)ggml_backend_cuda_ptr_on_device;
+    }
+    if (strcmp(name, "ggml_backend_get_state") == 0) {
+        return (void *)ggml_backend_cuda_get_state;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

@@ -17,8 +17,16 @@
 #include "llama-memory-recurrent.h"
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
+#include "llama-park-state.h"
 #include "llama-sampler.h"
 #include "llama.h"
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include <cctype>
 
@@ -290,9 +298,19 @@ llama_context::llama_context(
     if (const char * env = getenv("LLAMA_PARK_PROFILE")) {
         park_profile_n = std::max(0, atoi(env));
     }
+    // the generation window of the state check (LLAMA_PARK_WATCH graphs, 0: off) and the new backend at an unpark
+    if (const char * env = getenv("LLAMA_PARK_WATCH")) {
+        park_watch_n = std::max(0, atoi(env));
+    }
+    if (const char * env = getenv("LLAMA_PARK_RENEW_BACKEND")) {
+        park_renew_backend = atoi(env) != 0;
+    }
     if (model.park_available()) {
         park_profile_left = park_profile_n;
         park_profile_tag  = "after the load: ";
+        park_watch_phase  = park_watch_n > 0 ? 1 : 0;
+        park_watch_ref    = true;
+        park_watch_tag    = "after the load";
     }
 
     const auto & hparams = model.hparams;
@@ -2515,6 +2533,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!placement_checked && ubatch.n_tokens == 1 && !parked && model.park_available()) {
         placement_checked = true;
         placement_check("before the first park");
+        state_check("before the first park", false, true);
     }
     if (park_profile_left > 0 && ubatch.n_tokens == 1) {
         park_profile_left--;
@@ -2537,6 +2556,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = status;
         return nullptr;
     }
+
+    park_watch_step(ubatch.n_tokens);
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -5735,6 +5756,16 @@ bool llama_context::park(bool to_park) {
         cparams.op_offload = park_op_offload;
         parked = false;
     }
+    // unpark: a new backend for the device, as at a load (new streams and runtime queues, an empty pool and CUDA graph cache;
+    // the old one lived through the park and whatever ran on the device meanwhile; docs/DECISIONS.md 55). A move's unpark
+    // has a new backend already.
+    std::string renew = "";
+    if (!to_park && !park_from_file) {
+        const int64_t tr = ggml_time_us();
+        std::string why;
+        renew = backend_renew(dev, why) ? format(", new %s backend in %.1f ms", ggml_backend_dev_name(dev), (ggml_time_us() - tr) / 1000.0)
+                                        : ", the backend kept (" + why + ")";
+    }
     // the scheduler is built again: the device compute buffer of the old one is freed; parked, the new one plans nothing on the device
     sched_need_reserve = true;
     sched_reserve();
@@ -5762,16 +5793,20 @@ bool llama_context::park(bool to_park) {
     }
     size_t drv1 = 0, sys1 = 0;
     measure(drv1, sys1);
-    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB in %.1f ms, scheduler %.1f ms%s; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
+    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB in %.1f ms, scheduler %.1f ms%s%s; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
         __func__, to_park ? "parked" : "unparked", ok ? "" : " (with errors)",
         w_bytes / 1048576.0, (t1 - t0) / 1000.0, t1 > t0 ? w_bytes / 1e3 / (double) (t1 - t0) : 0.0,
-        kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
+        kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), renew.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
         sys0 ? std::to_string(sys0 >> 20).c_str() : "-", sys1 ? std::to_string(sys1 >> 20).c_str() : "-");
     zones_log_state(to_park ? "parked" : "unparked");
     if (!to_park) {
         placement_check("after the unpark");
+        state_check("after the unpark", false, false);
         park_profile_left = park_profile_n;
         park_profile_tag  = "after the unpark: ";
+        park_watch_phase  = park_watch_n > 0 ? 1 : 0;
+        park_watch_ref    = false;
+        park_watch_tag    = "after the unpark";
     }
     return ok;
 }
@@ -5891,6 +5926,333 @@ void llama_context::placement_check(const char * when) {
     } else {
         LLAMA_LOG_INFO("%s: placement check %s: OK: %s\n", __func__, when, summary.c_str());
     }
+}
+
+// a small text file (sysfs, procfs); empty if it cannot be read
+static std::string state_read(const std::string & path) {
+    std::string res;
+#if defined(__linux__)
+    FILE * f = fopen(path.c_str(), "r");
+    if (!f) {
+        return res;
+    }
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && res.size() < 65536) {
+        res.append(buf, n);
+    }
+    fclose(f);
+#else
+    GGML_UNUSED(path);
+#endif
+    return res;
+}
+
+#if defined(__linux__)
+// the numeric entries of a directory (KFD process ids, queue ids, topology nodes)
+static std::vector<std::string> state_list_dir(const std::string & path) {
+    std::vector<std::string> res;
+    if (DIR * d = opendir(path.c_str())) {
+        while (const dirent * e = readdir(d)) {
+            if (e->d_name[0] >= '0' && e->d_name[0] <= '9') {
+                res.emplace_back(e->d_name);
+            }
+        }
+        closedir(d);
+    }
+    return res;
+}
+#endif
+
+llama_context::state_kv llama_context::state_snapshot(int n_graphs) {
+    // n_graphs > 0: the counts since the last snapshot per graph (a generation window); 0: an idle snapshot, the counts are
+    // only reset
+    state_kv res;
+    auto add = [&](const std::string & k, const std::string & v) {
+        if (!v.empty()) {
+            res.emplace_back(k, v);
+        }
+    };
+    auto per_graph = [&](double v) {
+        return format("%.2f", n_graphs > 0 ? v / n_graphs : v);
+    };
+
+    // the context
+    add("threads", format("%d/%d", cparams.n_threads, cparams.n_threads_batch));
+    add("op_offload", cparams.op_offload ? "on" : "off");
+    if (sched) {
+        add("sched_copies", std::to_string(ggml_backend_sched_get_n_copies(sched.get())));
+        add("splits", std::to_string(ggml_backend_sched_get_n_splits(sched.get())));
+    }
+    size_t flex_on = 0, flex_off = 0;
+    for (const auto & fw : model.flex_weights()) {
+        (fw.on_gpu ? flex_on : flex_off) += ggml_nbytes(fw.w);
+    }
+    if (flex_on + flex_off > 0) {
+        add("groups_gpu_mib", format("%.0f", flex_on / 1048576.0));
+        add("groups_off_mib", format("%.0f", flex_off / 1048576.0));
+    }
+    if (memory) {
+        add("kv_dev_mib", format("%.0f", zones_dev_bytes(memory.get()) / 1048576.0));
+    }
+
+    // the backends: streams, pool, CUDA graphs, and what they did since the last snapshot
+    typedef int (*get_state_t)(ggml_backend_t, char *, size_t);
+    for (const auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = reg ? (get_state_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_state") : nullptr;
+        char buf[1024];
+        if (!fn || fn(b.get(), buf, sizeof(buf)) <= 0) {
+            continue;
+        }
+        const std::string prefix = std::string(ggml_backend_name(b.get())) + ".";
+        for (const auto & [k, v] : llama_state_parse(buf, prefix)) {
+            const bool count = k.compare(prefix.size(), 2, "n_") == 0;
+            if (!count) {
+                add(k, v);
+            } else if (n_graphs > 0) {
+                add(k, per_graph(atof(v.c_str())));
+            }
+        }
+    }
+
+#if defined(__linux__)
+    // the GPU: amdgpu power profile, clock levels, link, and the KFD processes and queues on it (read only, absent files skipped)
+    ggml_backend_dev_t gdev = active_device();
+    ggml_backend_dev_props props = {};
+    if (gdev) {
+        ggml_backend_dev_get_props(gdev, &props);
+    }
+    if (props.device_id && props.device_id[0]) {
+        const std::string d = std::string("/sys/bus/pci/devices/") + props.device_id + "/";
+        add("gpu.profile", llama_state_star_line(state_read(d + "pp_power_profile_mode"), true));
+        add("gpu.sclk", llama_state_star_line(state_read(d + "pp_dpm_sclk"), false));
+        add("gpu.mclk", llama_state_star_line(state_read(d + "pp_dpm_mclk"), false));
+        add("gpu.perf_level", llama_state_trim(state_read(d + "power_dpm_force_performance_level")));
+        const std::string speed = llama_state_trim(state_read(d + "current_link_speed"));
+        if (!speed.empty()) {
+            add("gpu.link", speed + " x" + llama_state_trim(state_read(d + "current_link_width")));
+        }
+        add("gpu.busy", llama_state_trim(state_read(d + "gpu_busy_percent")));
+
+        unsigned domain = 0, location = 0;
+        std::string gpu_id;
+        if (llama_state_pci_location(props.device_id, domain, location)) {
+            const std::string topo = "/sys/class/kfd/kfd/topology/nodes/";
+            for (const auto & n : state_list_dir(topo)) {
+                const std::string p = state_read(topo + n + "/properties");
+                unsigned long long loc = 0, dom = 0;
+                if (llama_state_prop(p, "location_id", loc) && loc == location && (!llama_state_prop(p, "domain", dom) || dom == domain)) {
+                    gpu_id = llama_state_trim(state_read(topo + n + "/gpu_id"));
+                    break;
+                }
+            }
+        }
+        if (!gpu_id.empty() && gpu_id != "0") {
+            // every KFD process with queues or memory on this GPU (the queues of all of them share the GPU's scheduler);
+            // the process ids are the host's, so "self" is known only without a PID namespace
+            const std::string procs = "/sys/class/kfd/kfd/proc/";
+            int n_procs = 0, n_compute = 0, n_sdma = 0;
+            long long evicted = 0;
+            std::string self = "-", list;
+            for (const auto & pid : state_list_dir(procs)) {
+                int c = 0, s = 0;
+                for (const auto & q : state_list_dir(procs + pid + "/queues/")) {
+                    const std::string qd = procs + pid + "/queues/" + q + "/";
+                    if (llama_state_trim(state_read(qd + "gpuid")) != gpu_id) {
+                        continue;
+                    }
+                    const std::string t = llama_state_trim(state_read(qd + "type"));
+                    (t == "0" || t == "compute" ? c : s)++;
+                }
+                const long long vram = atoll(state_read(procs + pid + "/vram_" + gpu_id).c_str());
+                const std::string ev = llama_state_trim(state_read(procs + pid + "/stats_" + gpu_id + "/evicted_ms"));
+                if (c + s == 0 && vram == 0) {
+                    continue;
+                }
+                n_procs++;
+                n_compute += c;
+                n_sdma    += s;
+                evicted   += atoll(ev.c_str());
+                const std::string item = format("%d/%d/%lld/%s", c, s, vram >> 20, ev.empty() ? "-" : ev.c_str());
+                list += (list.empty() ? "" : " ") + pid + ":" + item;
+                if (atoll(pid.c_str()) == (long long) getpid()) {
+                    self = item;
+                }
+            }
+            add("kfd.processes", std::to_string(n_procs));
+            add("kfd.queues", format("compute %d, sdma %d", n_compute, n_sdma));
+            add("kfd.self", self);
+            add("kfd.procs", list); // pid:compute/sdma queues/VRAM MiB/evicted ms
+            if (n_graphs > 0 && state_evicted_ms >= 0) {
+                add("kfd.n_evicted_ms", per_graph((double) (evicted - state_evicted_ms)));
+            }
+            state_evicted_ms = evicted;
+        }
+    }
+
+    // the CPU: runnable tasks, NUMA balancing, the CPUs the process may use, its CPU time and involuntary switches
+    {
+        const std::string la = state_read("/proc/loadavg");
+        char run[64] = {};
+        if (sscanf(la.c_str(), "%*s %*s %*s %63s", run) == 1) {
+            add("cpu.runnable", run);
+        }
+        add("cpu.numa_balancing", llama_state_trim(state_read("/proc/sys/kernel/numa_balancing")));
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+            add("cpu.affinity", std::to_string(CPU_COUNT(&set)));
+        }
+        rusage ru = {};
+        if (getrusage(RUSAGE_SELF, &ru) == 0) {
+            const int64_t cpu_us = (int64_t) ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec + (int64_t) ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
+            if (n_graphs > 0) {
+                add("cpu.n_cpu_ms", per_graph((cpu_us - state_cpu_us) / 1000.0));
+                add("cpu.n_nivcsw", per_graph((double) (ru.ru_nivcsw - state_nivcsw)));
+            }
+            state_cpu_us = cpu_us;
+            state_nivcsw = ru.ru_nivcsw;
+        }
+    }
+#endif
+    return res;
+}
+
+void llama_context::state_check(const char * when, bool gen, bool ref, int n_graphs, double ms_per_graph) {
+    state_kv cur;
+    if (gen) {
+        cur.emplace_back("graphs", std::to_string(n_graphs));
+        cur.emplace_back("ms_per_graph", format("%.2f", ms_per_graph));
+    }
+    for (auto & kv : state_snapshot(gen ? n_graphs : 0)) {
+        cur.push_back(std::move(kv));
+    }
+    const char * kind = gen ? "generation" : "idle";
+    LLAMA_LOG_INFO("%s: state %s (%s%s): %s\n", __func__, when, kind, gen ? ", counts per graph" : "", llama_state_join(cur).c_str());
+    state_kv & r = gen ? state_ref_gen : state_ref_idle;
+    if (ref) {
+        r = cur;
+        return;
+    }
+    if (r.empty()) {
+        return;
+    }
+    int n_diff = 0;
+    const std::string diff = llama_state_diff(r, cur, &n_diff);
+    LLAMA_LOG_INFO("%s: state %s (%s) against the load: %s\n", __func__, when, kind, n_diff > 0 ? diff.c_str() : "no difference");
+    if (gen) {
+        double ms_ref = 0.0;
+        for (const auto & [k, v] : r) {
+            if (k == "ms_per_graph") {
+                ms_ref = atof(v.c_str());
+            }
+        }
+        if (ms_ref > 0.0 && ms_per_graph > 1.5 * ms_ref) {
+            LLAMA_LOG_WARN("%s: the generation %s takes %.2f ms per graph, %.2f ms after the load (%.1fx); the differences are above\n",
+                __func__, when, ms_per_graph, ms_ref, ms_per_graph / ms_ref);
+        }
+    }
+}
+
+void llama_context::park_watch_step(uint32_t n_tokens) {
+    // after each graph of a decode: the window of park_watch_n single-token graphs starts after the profiled ones; a batch of
+    // several tokens or a pause of more than a second between graphs (a new request) starts it again
+    if (park_watch_phase == 0 || !sched) {
+        return;
+    }
+    if (parked) {
+        park_watch_phase = 1; // a request on the parked (CPU) instance is not the state compared
+        return;
+    }
+    const int64_t now = ggml_time_us();
+    if (n_tokens != 1 || (park_watch_phase == 2 && now - park_watch_tlast > 1000000)) {
+        park_watch_phase = 1;
+        if (n_tokens != 1) {
+            return;
+        }
+    }
+    park_watch_tlast = now;
+    if (park_watch_phase == 1) {
+        if (park_profile_left > 0) {
+            return;
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        (void) state_snapshot(0); // the counts start here
+        park_watch_t0    = ggml_time_us();
+        park_watch_tlast = park_watch_t0;
+        park_watch_count = 0;
+        park_watch_phase = 2;
+        return;
+    }
+    if (++park_watch_count < park_watch_n) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    const double ms = (ggml_time_us() - park_watch_t0) / 1000.0 / park_watch_count;
+    park_watch_phase = 0;
+    state_check(park_watch_tag.c_str(), true, park_watch_ref, park_watch_count, ms);
+}
+
+bool llama_context::backend_renew(ggml_backend_dev_t dev, std::string & why) {
+    // the same checks as a move: a state that holds the backend itself stays with it
+    if (!park_renew_backend) {
+        why = "LLAMA_PARK_RENEW_BACKEND=0";
+    } else if (!dev) {
+        why = "no device";
+    } else if (moe_cache) {
+        why = "the MoE cache";
+    } else if (buf_layer_inp_dev || layer_inp_backend) {
+        why = "the layer input device buffer";
+    } else if (!sampling.samplers.empty()) {
+        why = "the backend samplers";
+    }
+    size_t idx = SIZE_MAX;
+    for (size_t i = 0; why.empty() && i < backends.size(); ++i) {
+        if (ggml_backend_get_device(backends[i].get()) == dev) {
+            idx = i;
+        }
+    }
+    if (why.empty() && idx == SIZE_MAX) {
+        why = "no backend on the device";
+    }
+    if (!why.empty()) {
+        return false;
+    }
+    ggml_backend_t nb = ggml_backend_dev_init(dev, nullptr);
+    if (!nb) {
+        why = "the new backend did not initialize";
+        return false;
+    }
+    // the scheduler (its events and graph copies) goes first, then the old backend (its streams, pool and graph cache)
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    ggml_backend_synchronize(backends[idx].get());
+    sched.reset();
+    for (auto & res : gf_res_prev) {
+        res.reset();
+    }
+    gf_res_prev_active = nullptr;
+    ggml_backend_t old = backends[idx].get();
+    for (auto & p : set_n_threads_fns) {
+        if (p.first == old) {
+            p.first = nb;
+        }
+    }
+    for (auto & p : backend_ptrs) {
+        if (p == old) {
+            p = nb;
+        }
+    }
+    backends[idx].reset(nb);
+    set_abort_callback(abort_callback, abort_callback_data);
+    sched_need_reserve = true;
+    return true;
 }
 
 ggml_backend_dev_t llama_context::active_device() const {
