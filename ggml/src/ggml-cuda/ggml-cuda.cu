@@ -7600,10 +7600,21 @@ static int ggml_backend_cuda_get_state(ggml_backend_t backend, char * buf, size_
         return 0;
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    int n_streams = 0;
+    int n_streams = 0, n_pending = 0;
     size_t pool_bytes = 0;
+    ggml_cuda_set_device(ctx->device);
+    // work still queued on a stream of the backend (a query does not wait; the per-thread and the legacy default stream
+    // are not queried: the runtime creates them at their first use, with a hardware queue)
+    auto pending = [](cudaStream_t s) {
+        const cudaError_t err = cudaStreamQuery(s);
+        (void) cudaGetLastError();
+        return err == cudaErrorNotReady ? 1 : 0;
+    };
     for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-        n_streams  += ctx->streams[ctx->device][s] != nullptr;
+        if (ctx->streams[ctx->device][s] != nullptr) {
+            n_streams++;
+            n_pending += pending(ctx->streams[ctx->device][s]);
+        }
         pool_bytes += ctx->pools[ctx->device][s] ? ctx->pools[ctx->device][s]->held_bytes() : 0;
     }
     int n_graphs = 0, n_instances = 0, n_warm = 0;
@@ -7616,10 +7627,10 @@ static int ggml_backend_cuda_get_state(ggml_backend_t backend, char * buf, size_
 #endif // USE_CUDA_GRAPH
     auto & c = ctx->counters;
     const int n = snprintf(buf, size,
-        "streams=%d;pool_mib=%.1f;graphs=%d;graph_instances=%d;graphs_warm=%d;"
+        "streams=%d;pending_streams=%d;pool_mib=%.1f;graphs=%d;graph_instances=%d;graphs_warm=%d;"
         "n_graph_replay=%lld;n_graph_capture=%lld;n_graph_direct=%lld;n_graph_instantiate=%lld;n_graph_update=%lld;"
         "n_graph_update_fail=%lld;n_pool_malloc=%lld;n_pool_malloc_mib=%.1f;n_pool_flush=%lld;n_pool_free=%lld",
-        n_streams, pool_bytes / 1048576.0, n_graphs, n_instances, n_warm,
+        n_streams, n_pending, pool_bytes / 1048576.0, n_graphs, n_instances, n_warm,
         (long long) c.graph_replay, (long long) c.graph_capture, (long long) c.graph_direct, (long long) c.graph_instantiate,
         (long long) c.graph_update, (long long) c.graph_update_fail, (long long) c.pool_malloc, c.pool_malloc_bytes / 1048576.0,
         (long long) c.pool_flush, (long long) c.pool_free);

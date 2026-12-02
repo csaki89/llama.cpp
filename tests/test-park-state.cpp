@@ -64,6 +64,10 @@ int main() {
     check(n == 3, "diff count");
     check_eq(llama_state_diff(ref, ref, &n), "", "no diff");
     check(n == 0, "no diff count");
+    // the KFD runlist: two processes of 5 compute queues on a GPU whose KFD has 8 hardware queues
+    check_eq(llama_state_runlist(10, 8, 2), "10 compute queues of 2 processes on the GPU, the KFD has 8 hardware queues for them", "runlist oversubscribed");
+    check_eq(llama_state_runlist(8, 8, 2), "", "runlist full but fits");
+    check_eq(llama_state_runlist(10, 0, 2), "", "runlist slots unknown");
     check_eq(llama_state_join({ { "a", "1" }, { "b", "x y" } }), "a=1, b=x y", "join");
 
     if (n_fail == 0) {

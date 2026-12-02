@@ -453,11 +453,13 @@ private:
     int64_t  state_cpu_us      = 0; // the process CPU time, involuntary context switches, KFD eviction time at the last snapshot
     int64_t  state_nivcsw      = 0;
     int64_t  state_evicted_ms  = -1;
+    std::string state_runlist_why; // the KFD runlist of the GPU is oversubscribed: the counts (empty: it fits, or unknown)
 
-    // the unpark brings a new backend for the model's device (new streams and runtime queues, an empty pool and CUDA graph
-    // cache), as a load does (LLAMA_PARK_RENEW_BACKEND=0: the old one stays); false with the reason when it stays
-    bool backend_renew(ggml_backend_dev_t dev, std::string & why);
-    bool park_renew_backend = true;
+    // the GPU self-check (DECISIONS.md 56): work still queued on this process's streams, and an oversubscribed KFD runlist
+    // (the queues of all processes on the GPU above its hardware queue slots), WARN with the cause; after the park also how
+    // busy the GPU is while this process has nothing queued
+    void gpu_check(const char * when, const state_kv & cur);
+    void park_gpu_check();
 
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)

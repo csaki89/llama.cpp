@@ -154,6 +154,21 @@ inline std::string llama_state_diff(const llama_state_kv & ref, const llama_stat
     return res;
 }
 
+// the KFD runlist of a GPU (DECISIONS.md 56): with the hardware scheduler every user-mode compute queue of every process
+// needs a hardware queue slot; when the queues of all processes on the GPU are more than the slots the KFD has
+// (topology num_cp_queues), the runlist is oversubscribed ("Runlist is getting oversubscribed" in the kernel log) and the
+// scheduler maps the queues in turns: the GPU stays busy with no work queued, and a process whose queues are out waits
+// for a time slice at every submission. Empty when the counts are unknown or fit; else the cause in words.
+inline std::string llama_state_runlist(int n_compute, long long n_hw, int n_procs) {
+    if (n_hw <= 0 || n_compute <= n_hw) {
+        return "";
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%d compute queues of %d processes on the GPU, the KFD has %lld hardware queues for them", n_compute,
+        n_procs, n_hw);
+    return buf;
+}
+
 inline std::string llama_state_join(const llama_state_kv & kv) {
     std::string res;
     for (const auto & [key, value] : kv) {
