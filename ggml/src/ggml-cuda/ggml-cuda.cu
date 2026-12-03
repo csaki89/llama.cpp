@@ -1476,6 +1476,21 @@ struct ggml_cuda_vmm_arena {
     size_t      rsize    = 0;
 };
 
+// cumulative times (us) of the VMM calls and the mapped / unmapped chunk counts, read by the K/V relayout for its breakdown
+// (ggml_backend_vmm_times): address reserve, create, map, set access, KFD barrier allocation, blind wait, zeroing (launch),
+// device sync after the zeroing, barrier free, device sync before an unmap or free, unmap, release, address free
+enum { GGML_CUDA_VT_RESERVE, GGML_CUDA_VT_CREATE, GGML_CUDA_VT_MAP, GGML_CUDA_VT_ACCESS, GGML_CUDA_VT_BARRIER, GGML_CUDA_VT_WAIT,
+       GGML_CUDA_VT_ZERO, GGML_CUDA_VT_SYNC, GGML_CUDA_VT_BARRIER_FREE, GGML_CUDA_VT_SYNC_FREE, GGML_CUDA_VT_UNMAP, GGML_CUDA_VT_RELEASE,
+       GGML_CUDA_VT_ADDR_FREE, GGML_CUDA_VT_N_MAP, GGML_CUDA_VT_N_UNMAP, GGML_CUDA_VT_COUNT };
+static std::atomic<int64_t> ggml_cuda_vmm_time[GGML_CUDA_VT_COUNT];
+template <typename F> static auto ggml_cuda_vmm_timed(int i, F && f) {
+    const int64_t t0 = ggml_time_us();
+    auto r = f();
+    ggml_cuda_vmm_time[i] += ggml_time_us() - t0;
+    return r;
+}
+#define GGML_CUDA_VMM_T(i, expr) ggml_cuda_vmm_timed(GGML_CUDA_VT_##i, [&]() { return (expr); })
+
 // counters: live arenas, mapped bytes; of the last commit: mapping end -> first access (us), of which the sync (us)
 static std::atomic<int64_t> ggml_cuda_vmm_stat[4];
 
@@ -1487,7 +1502,7 @@ static void ggml_cuda_vmm_arena_unref(ggml_cuda_vmm_arena * arena) {
         return;
     }
     ggml_cuda_set_device(arena->device);
-    const cudaError_t r_sync = cudaDeviceSynchronize();
+    const cudaError_t r_sync = GGML_CUDA_VMM_T(SYNC_FREE, cudaDeviceSynchronize());
     if (r_sync != cudaSuccess) {
         GGML_LOG_ERROR("%s: device synchronize before freeing the arena failed (%d)\n", __func__, (int) r_sync);
         (void) cudaGetLastError();
@@ -1496,7 +1511,7 @@ static void ggml_cuda_vmm_arena_unref(ggml_cuda_vmm_arena * arena) {
     if (arena->per_chunk) {
         ggml_cuda_vmm_ranges_remove((void *) arena->base); // the chunk reservations went with the sections
     } else {
-        const auto r = arena->rbase ? cuMemAddressFree(arena->rbase, arena->rsize) : cuMemAddressFree(arena->base, arena->reserved);
+        const auto r = GGML_CUDA_VMM_T(ADDR_FREE, arena->rbase ? cuMemAddressFree(arena->rbase, arena->rsize) : cuMemAddressFree(arena->base, arena->reserved));
         r_free = (int) r;
         if (!GGML_CUDA_VMM_OK(r)) {
             GGML_LOG_ERROR("%s: address free %p + %zu failed (%d): the range and its VRAM stay\n", __func__, (void *) arena->base, arena->reserved, r_free);
@@ -1532,7 +1547,7 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
         // each mapping on its own (ROCR-Runtime issue 285), its handle only after the unmap; then the chunk reservations, or the
         // range with the arena; no stream may use a chunk when it is unmapped
         ggml_cuda_set_device(device);
-        const cudaError_t r_sync = cudaDeviceSynchronize();
+        const cudaError_t r_sync = GGML_CUDA_VMM_T(SYNC_FREE, cudaDeviceSynchronize());
         if (r_sync != cudaSuccess) {
             GGML_LOG_ERROR("%s: device synchronize before the unmap failed (%d)\n", __func__, (int) r_sync);
             (void) cudaGetLastError();
@@ -1543,14 +1558,15 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
         }
         size_t n_kept = 0; // chunks whose unmap failed: their handle and reservation stay (a visible leak, not a release under a mapping)
         for (auto & m : mappings) {
-            const auto r_unmap = cuMemUnmap(m.ptr, m.size);
+            const auto r_unmap = GGML_CUDA_VMM_T(UNMAP, cuMemUnmap(m.ptr, m.size));
+            ggml_cuda_vmm_time[GGML_CUDA_VT_N_UNMAP]++;
             if (!GGML_CUDA_VMM_OK(r_unmap)) {
                 GGML_LOG_ERROR("%s: unmap %p + %zu failed (%d): the chunk is kept\n", __func__, (void *) m.ptr, m.size, (int) r_unmap);
                 (void) cudaGetLastError();
                 n_kept++;
                 continue;
             }
-            const auto r_release = cuMemRelease(m.handle);
+            const auto r_release = GGML_CUDA_VMM_T(RELEASE, cuMemRelease(m.handle));
             ggml_cuda_vmm_stat[1] -= (int64_t) m.size;
             if (!GGML_CUDA_VMM_OK(r_release)) {
                 GGML_LOG_ERROR("%s: release of the chunk at %p failed (%d)\n", __func__, (void *) m.ptr, (int) r_release);
@@ -1568,7 +1584,7 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
     // per-chunk arena: a reservation of one chunk exactly at want; false if the runtime puts it elsewhere (then given back)
     bool reserve_at(CUdeviceptr want) {
         CUdeviceptr got = 0;
-        const auto r = cuMemAddressReserve(&got, arena->chunk, 0, want, 0);
+        const auto r = GGML_CUDA_VMM_T(RESERVE, cuMemAddressReserve(&got, arena->chunk, 0, want, 0));
         GGML_CUDA_VMM_LOG("%s: reserve %zu bytes at %p: %p, %d\n", __func__, arena->chunk, (void *) want, (void *) got, (int) r);
         if (!GGML_CUDA_VMM_OK(r)) {
             GGML_LOG_WARN("%s: reserving %zu bytes at %p failed (%d)\n", __func__, arena->chunk, (void *) want, (int) r);
@@ -1598,7 +1614,7 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
     // the chunk reservations from index from on
     void free_reservations(size_t from) {
         while (resv.size() > from) {
-            const auto r = cuMemAddressFree(resv.back(), arena->chunk);
+            const auto r = GGML_CUDA_VMM_T(ADDR_FREE, cuMemAddressFree(resv.back(), arena->chunk));
             if (!GGML_CUDA_VMM_OK(r)) {
                 GGML_LOG_ERROR("%s: address free %p + %zu failed (%d)\n", __func__, (void *) resv.back(), arena->chunk, (int) r);
                 (void) cudaGetLastError();
@@ -1611,14 +1627,14 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
     // runtime does not give the address again: the section then ends below chunk i (the reservations above are given back too)
     bool renew(size_t i) {
         const CUdeviceptr p = resv[i];
-        const auto r_free = cuMemAddressFree(p, arena->chunk);
+        const auto r_free = GGML_CUDA_VMM_T(ADDR_FREE, cuMemAddressFree(p, arena->chunk));
         if (!GGML_CUDA_VMM_OK(r_free)) {
             GGML_LOG_ERROR("%s: address free %p + %zu failed (%d): the chunk keeps its VRAM\n", __func__, (void *) p, arena->chunk, (int) r_free);
             (void) cudaGetLastError();
             return true; // still reserved, the section is intact
         }
         CUdeviceptr got = 0;
-        const auto r = cuMemAddressReserve(&got, arena->chunk, 0, p, 0);
+        const auto r = GGML_CUDA_VMM_T(RESERVE, cuMemAddressReserve(&got, arena->chunk, 0, p, 0));
         GGML_CUDA_VMM_LOG("%s: reserve %zu bytes at %p again: %p, %d\n", __func__, arena->chunk, (void *) p, (void *) got, (int) r);
         if (GGML_CUDA_VMM_OK(r) && got == p) {
             return true;
@@ -1653,14 +1669,14 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id   = arena->physical_device;
             CUmemGenericAllocationHandle handle;
-            const auto r_create = cuMemCreate(&handle, chunk, &prop, 0);
+            const auto r_create = GGML_CUDA_VMM_T(CREATE, cuMemCreate(&handle, chunk, &prop, 0));
             GGML_CUDA_VMM_LOG("%s: create %zu bytes on device %d: %d\n", __func__, chunk, arena->physical_device, (int) r_create);
             if (!GGML_CUDA_VMM_OK(r_create)) {
                 GGML_LOG_ERROR("%s: create %zu bytes failed (%d)\n", __func__, chunk, (int) r_create);
                 return false;
             }
             const CUdeviceptr ptr = (CUdeviceptr) ((char *) base + mapped);
-            const auto r_map = cuMemMap(ptr, chunk, 0, handle, 0);
+            const auto r_map = GGML_CUDA_VMM_T(MAP, cuMemMap(ptr, chunk, 0, handle, 0));
             GGML_CUDA_VMM_LOG("%s: map %p + %zu (section offset %zu of %zu, arena offset %zu of %zu): %d\n", __func__, (void *) ptr, chunk,
                 mapped, section, (size_t) ((char *) ptr - (char *) arena->base), arena->reserved, (int) r_map);
             if (!GGML_CUDA_VMM_OK(r_map)) {
@@ -1672,7 +1688,7 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
             access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             access.location.id   = arena->physical_device;
             access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            const auto r_access = cuMemSetAccess(ptr, chunk, &access, 1);
+            const auto r_access = GGML_CUDA_VMM_T(ACCESS, cuMemSetAccess(ptr, chunk, &access, 1));
             GGML_CUDA_VMM_LOG("%s: set access %p + %zu read/write for device %d: %d\n", __func__, (void *) ptr, chunk, arena->physical_device, (int) r_access);
             if (!GGML_CUDA_VMM_OK(r_access)) {
                 GGML_LOG_ERROR("%s: set access %p + %zu failed (%d)\n", __func__, (void *) ptr, chunk, (int) r_access);
@@ -1682,6 +1698,7 @@ struct ggml_backend_cuda_growable_buffer_context : ggml_backend_cuda_buffer_cont
             }
             mappings.push_back({ ptr, chunk, handle });
             mapped += chunk;
+            ggml_cuda_vmm_time[GGML_CUDA_VT_N_MAP]++;
             ggml_cuda_vmm_stat[1] += (int64_t) chunk;
 
             arena->pending.push_back({ ptr, chunk });
@@ -1702,7 +1719,7 @@ static bool ggml_cuda_vmm_commit(ggml_cuda_vmm_arena * arena) {
     // the barrier block is freed only after the sync at the end: cudaFree synchronizes the device, which is idle by then
     void * barrier = nullptr;
     if (mode.barrier) {
-        const cudaError_t r_barrier = cudaMalloc(&barrier, 4ull << 20);
+        const cudaError_t r_barrier = GGML_CUDA_VMM_T(BARRIER, cudaMalloc(&barrier, 4ull << 20));
         if (r_barrier != cudaSuccess) {
             (void) cudaGetLastError();
             GGML_LOG_ERROR("%s: the KFD barrier allocation failed (%d, device memory full?): %zu new mappings not committed, "
@@ -1711,14 +1728,16 @@ static bool ggml_cuda_vmm_commit(ggml_cuda_vmm_arena * arena) {
         }
     }
     if (mode.wait_ms > 0) {
+        const int64_t tw = ggml_time_us();
         std::this_thread::sleep_for(std::chrono::milliseconds(mode.wait_ms));
+        ggml_cuda_vmm_time[GGML_CUDA_VT_WAIT] += ggml_time_us() - tw;
     }
     const int64_t t1 = ggml_time_us();
     ggml_cuda_vmm_stat[2] = t1 - arena->t_mapped;
     ggml_cuda_vmm_stat[3] = t1 - t0;
     size_t bytes = 0;
     for (const auto & p : arena->pending) {
-        const cudaError_t r_zero = cudaMemset((void *) p.first, 0, p.second);
+        const cudaError_t r_zero = GGML_CUDA_VMM_T(ZERO, cudaMemset((void *) p.first, 0, p.second));
         GGML_CUDA_VMM_LOG("%s: zero %p + %zu: %d\n", __func__, (void *) p.first, p.second, (int) r_zero);
         if (r_zero != cudaSuccess) {
             (void) cudaDeviceSynchronize();
@@ -1727,9 +1746,9 @@ static bool ggml_cuda_vmm_commit(ggml_cuda_vmm_arena * arena) {
         }
         bytes += p.second;
     }
-    const cudaError_t r_sync = cudaDeviceSynchronize();
+    const cudaError_t r_sync = GGML_CUDA_VMM_T(SYNC, cudaDeviceSynchronize());
     const int64_t t2 = ggml_time_us();
-    (void) cudaFree(barrier);
+    (void) GGML_CUDA_VMM_T(BARRIER_FREE, cudaFree(barrier));
     GGML_CUDA_VMM_LOG("%s: %zu chunks, %zu bytes: wait for the mappings %.2f ms (barrier %s, wait %d ms), zeroing %.2f ms, sync: %d, barrier free %.2f ms\n",
         __func__, arena->pending.size(), bytes, (t1 - t0) / 1000.0, barrier ? "done" : "off", mode.wait_ms, (t2 - t1) / 1000.0, (int) r_sync,
         (ggml_time_us() - t2) / 1000.0);
@@ -1839,7 +1858,7 @@ static void * ggml_backend_cuda_vmm_arena_new(ggml_backend_buffer_type_t buft, s
     }
     const size_t reserved = align * ((std::max<size_t>(size, 1) + align - 1) / align);
     CUdeviceptr base = 0;
-    const auto r_reserve = cuMemAddressReserve(&base, reserved, align, 0, 0);
+    const auto r_reserve = GGML_CUDA_VMM_T(RESERVE, cuMemAddressReserve(&base, reserved, align, 0, 0));
     GGML_CUDA_VMM_LOG("%s: device %d (physical %d): reserve %zu bytes at %p (granularity recommended %zu, minimum %zu, chunk alignment %zu): %d\n",
         __func__, device, physical, reserved, (void *) base, gran_rec, gran_min, align, (int) r_reserve);
     if (!GGML_CUDA_VMM_OK(r_reserve)) {
@@ -1852,7 +1871,7 @@ static void * ggml_backend_cuda_vmm_arena_new(ggml_backend_buffer_type_t buft, s
     if (rt.rocm10 && (uintptr_t) base % align != 0) {
         (void) cuMemAddressFree(base, reserved);
         rsize = reserved + align;
-        const auto r_again = cuMemAddressReserve(&rbase, rsize, align, 0, 0);
+        const auto r_again = GGML_CUDA_VMM_T(RESERVE, cuMemAddressReserve(&rbase, rsize, align, 0, 0));
         GGML_CUDA_VMM_LOG("%s: base %p not aligned to %zu: reserve %zu bytes: %p, %d\n", __func__, (void *) base, align, rsize, (void *) rbase, (int) r_again);
         if (!GGML_CUDA_VMM_OK(r_again)) {
             (void) cudaGetLastError();
@@ -1873,7 +1892,7 @@ static void * ggml_backend_cuda_vmm_arena_new(ggml_backend_buffer_type_t buft, s
     }
     per_chunk = per_chunk && !ggml_cuda_vmm_per_chunk_failed;
     if (per_chunk) {
-        const auto r_free = rbase ? cuMemAddressFree(rbase, rsize) : cuMemAddressFree(base, reserved);
+        const auto r_free = GGML_CUDA_VMM_T(ADDR_FREE, rbase ? cuMemAddressFree(rbase, rsize) : cuMemAddressFree(base, reserved));
         if (!GGML_CUDA_VMM_OK(r_free)) {
             GGML_LOG_WARN("%s: giving back the range for the chunk reservations failed (%d), one range is kept\n", __func__, (int) r_free);
             (void) cudaGetLastError();
@@ -1895,6 +1914,14 @@ static void * ggml_backend_cuda_vmm_arena_new(ggml_backend_buffer_type_t buft, s
         ggml_cuda_vmm_ranges_add((void *) base, reserved, chunk);
     }
     return arena;
+}
+
+// the cumulative VMM call times and chunk counts (GGML_CUDA_VT_*), up to n of them; the count of those there are
+static int ggml_backend_cuda_vmm_times(int64_t * times, int n) {
+    for (int i = 0; i < n && i < GGML_CUDA_VT_COUNT; ++i) {
+        times[i] = ggml_cuda_vmm_time[i];
+    }
+    return GGML_CUDA_VT_COUNT;
 }
 
 // stats[4]: live arenas, mapped bytes, last commit: mapping end -> first access (us), of which the sync (us)
@@ -2018,7 +2045,7 @@ static bool ggml_backend_cuda_buffer_shrink(ggml_backend_buffer_t buffer, size_t
         return true;
     }
     ggml_cuda_set_device(ctx->device);
-    (void) cudaDeviceSynchronize(); // no stream may use a chunk when it is unmapped
+    (void) GGML_CUDA_VMM_T(SYNC_FREE, cudaDeviceSynchronize()); // no stream may use a chunk when it is unmapped
     const size_t chunk      = ctx->arena->chunk;
     const size_t keep       = chunk * ((std::max<size_t>(size, 1) + chunk - 1) / chunk);
     const size_t size_old   = buffer->size;
@@ -2026,13 +2053,14 @@ static bool ggml_backend_cuda_buffer_shrink(ggml_backend_buffer_t buffer, size_t
     auto & pending = ctx->arena->pending;
     while (!ctx->mappings.empty() && ctx->mapped - ctx->mappings.back().size >= keep) {
         const auto m = ctx->mappings.back();
-        const auto r_unmap = cuMemUnmap(m.ptr, m.size);
+        const auto r_unmap = GGML_CUDA_VMM_T(UNMAP, cuMemUnmap(m.ptr, m.size));
+        ggml_cuda_vmm_time[GGML_CUDA_VT_N_UNMAP]++;
         if (!GGML_CUDA_VMM_OK(r_unmap)) {
             GGML_LOG_ERROR("%s: buffer %p: unmap %p + %zu failed (%d)\n", __func__, (void *) ctx->base, (void *) m.ptr, m.size, (int) r_unmap);
             (void) cudaGetLastError();
             return false;
         }
-        const auto r_release = cuMemRelease(m.handle);
+        const auto r_release = GGML_CUDA_VMM_T(RELEASE, cuMemRelease(m.handle));
         if (!GGML_CUDA_VMM_OK(r_release)) {
             GGML_LOG_ERROR("%s: buffer %p: release of the chunk at %p failed (%d)\n", __func__, (void *) ctx->base, (void *) m.ptr, (int) r_release);
             (void) cudaGetLastError();
@@ -7696,6 +7724,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_vmm_stats") == 0) {
         return (void *)ggml_backend_cuda_vmm_stats;
+    }
+    if (strcmp(name, "ggml_backend_vmm_times") == 0) {
+        return (void *)ggml_backend_cuda_vmm_times;
     }
     if (strcmp(name, "ggml_backend_vmm_arena_free") == 0) {
         return (void *)ggml_backend_cuda_vmm_arena_free;

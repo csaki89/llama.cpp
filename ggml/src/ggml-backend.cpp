@@ -29,6 +29,11 @@
 #include <sys/sysctl.h>
 #endif
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+#include <atomic>
+
 
 // backend buffer type
 
@@ -3105,6 +3110,78 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
     };
 
     return &ggml_backend_cpu_buffer_type;
+}
+
+// dual-buffer fork: a host buffer straight from the OS (anonymous mmap / VirtualAlloc): zero-filled, pageable, its pages committed
+// on the first write (the zeroing is the kernel's, nothing is written here), given back at once when it is freed; on Linux
+// transparent huge pages are asked for (MADV_HUGEPAGE: a fault maps 2 MiB where THP is on). Not registered with any device.
+// times: [0] map (us), [1] unmap (us), [2] maps, [3] unmaps, cumulative
+static std::atomic<int64_t> ggml_backend_cpu_reserve_stat[4];
+
+static void ggml_backend_cpu_reserve_free_buffer(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+    const int64_t t0 = ggml_time_us();
+#if defined(_WIN32)
+    VirtualFree(buffer->context, 0, MEM_RELEASE);
+#else
+    munmap(buffer->context, buffer->size);
+#endif
+    ggml_backend_cpu_reserve_stat[1] += ggml_time_us() - t0;
+    ggml_backend_cpu_reserve_stat[3]++;
+}
+
+static const struct ggml_backend_buffer_i ggml_backend_cpu_reserve_i = {
+    /* .free_buffer     = */ ggml_backend_cpu_reserve_free_buffer,
+    /* .get_base        = */ ggml_backend_cpu_buffer_get_base,
+    /* .init_tensor     = */ NULL, // no initialization required
+    /* .memset_tensor   = */ ggml_backend_cpu_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cpu_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cpu_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_cpu_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cpu_buffer_clear,
+    /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
+};
+
+ggml_backend_buffer_t ggml_backend_cpu_buffer_reserve(size_t size) {
+    if (size == 0) {
+        return NULL;
+    }
+    const int64_t t0 = ggml_time_us();
+#if defined(_WIN32)
+    void * ptr = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void * ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        ptr = NULL;
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (ptr) {
+        (void) madvise(ptr, size, MADV_HUGEPAGE);
+    }
+#endif
+#endif
+    ggml_backend_cpu_reserve_stat[0] += ggml_time_us() - t0;
+    ggml_backend_cpu_reserve_stat[2]++;
+    if (!ptr) {
+        GGML_LOG_ERROR("%s: failed to map %zu bytes\n", __func__, size);
+        return NULL;
+    }
+    return ggml_backend_buffer_init(ggml_backend_cpu_buffer_type(), ggml_backend_cpu_reserve_i, ptr, size);
+}
+
+bool ggml_backend_buffer_is_cpu_reserve(ggml_backend_buffer_t buffer) {
+    return buffer && buffer->iface.free_buffer == ggml_backend_cpu_reserve_free_buffer;
+}
+
+void ggml_backend_cpu_reserve_times(int64_t * times) {
+    for (int i = 0; i < 4; ++i) {
+        times[i] = ggml_backend_cpu_reserve_stat[i];
+    }
 }
 
 ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) {

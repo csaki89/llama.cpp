@@ -483,6 +483,11 @@ extern "C" {
     // CPU buffer types are always available
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
+    // dual-buffer fork: a CPU buffer straight from the OS (zero-filled, pageable, committed on the first write, given back when
+    // freed); is_cpu_reserve: made by it; times: [0] map us, [1] unmap us, [2] maps, [3] unmaps (cumulative)
+    GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_reserve(size_t size);
+    GGML_API bool                       ggml_backend_buffer_is_cpu_reserve(ggml_backend_buffer_t buffer);
+    GGML_API void                       ggml_backend_cpu_reserve_times(int64_t * times);
 
 #ifdef  __cplusplus
 }

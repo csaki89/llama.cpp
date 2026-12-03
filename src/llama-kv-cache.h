@@ -330,6 +330,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> relayout_target;
     bool relayout_targets_only = false; // flex_move: the layers without a target keep their buffers
     std::vector<ggml_backend_buffer_type_t> park_bufts; // the device buffer type of each layer before the park (null = was on the host)
+    bool     relayout_park = false; // park_kv to the host: the layers that go there share one host area of their exact size
+    uint32_t park_n        = 0;     // parked: the size (cells) the K/V had before the park, the unpark brings it back to it
 
     const llama_model & model;
     const llama_hparams & hparams;
