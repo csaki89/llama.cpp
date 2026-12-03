@@ -410,8 +410,24 @@ public:
     // llama_move_device: the model's GPU part to another GPU device of the process (parked first, back unparked there)
     bool move_device(ggml_backend_dev_t to);
     ggml_backend_dev_t active_device() const; // the model's GPU (parked from it while parked), NULL = none
+    // why the last move (or unpark) failed, "" after a success (docs/DECISIONS.md 57)
+    const std::string & last_move_error() const { return move_error.empty() ? park_error : move_error; }
+    void move_refused(const std::string & why) { move_error = why; park_error.clear(); } // a move refused before it started
 
 private:
+    // the backends of a move: the new device's backend takes the old one's place (the old one is handed back, not freed), the
+    // buffer types, the output buffer and the scheduler follow
+    ggml_backend_t move_backends(ggml_backend_dev_t from, ggml_backend_dev_t to, ggml_backend_t backend_to);
+    // the device bytes the model needs on a device right after an unpark there: the weights put back at once, the K/V of the
+    // layers on the device, the compute buffers (as reserved now) and the zones margin
+    size_t move_need() const;
+    // test aid: LLAMA_PARK_TEST_FAIL=weights|kv|reserve makes that step of every unpark fail, move-weights|move-kv|move-reserve
+    // only of the unpark of a move on its new device, room the room check of a move (the rollback paths)
+    bool park_test_fail(const char * step) const;
+
+    size_t park_compute = 0; // the device compute buffers before the park
+    std::string park_error; // why the last unpark failed
+    std::string move_error; // why the last move failed
     bool park_from_file  = false; // the unpark of a move reads the GPU weights from the model file
     bool parked          = false;
     bool park_op_offload = true; // cparams.op_offload before the park

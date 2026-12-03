@@ -857,9 +857,12 @@ extern "C" {
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")
     // or PCI bus id ("0000:03:00.0"): parked first if it is not, the K/V goes over through the host, the host copies move to the
     // new device's host buffer, the old device's backend is freed, and the GPU weights load from the model file onto the new
-    // device (the zones are measured there again). The CPU layers stay. Returns false if the model cannot move (it stays
-    // where it was) or the unpark on the new device failed (it stays parked there).
+    // device (the zones are measured there again). The CPU layers stay. All or nothing: the room on the new device is checked
+    // first (weights, K/V, compute buffers, margin), and a failure on the way rolls back, the model is on its old device again
+    // as it was (unparked with its K/V, or parked if it was parked); false then, llama_move_device_error says why.
     LLAMA_API bool llama_move_device(struct llama_context * ctx, const char * device);
+    // why the last llama_move_device (or llama_park(false)) failed, "" after a success
+    LLAMA_API const char * llama_move_device_error(const struct llama_context * ctx);
     // the GPU device the model is on (or parked from), NULL = none
     LLAMA_API const char * llama_active_device(const struct llama_context * ctx);
     // Parked, the first decode repacks the park copies for the CPU (a demote, if the RAM allows); the repacked copies stay

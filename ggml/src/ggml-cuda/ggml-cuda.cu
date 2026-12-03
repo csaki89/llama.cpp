@@ -1206,7 +1206,7 @@ static bool ggml_cuda_vmm_debug() {
 // its own update on the same entity (FIFO) and flushes the TLB, so mapping a fresh allocation larger than the ROCr 2 MiB
 // suballocation block is a barrier for all the updates queued before it (NAS: 0.2-0.4 ms; a blind wait is not reliable).
 // GGML_CUDA_VMM_SYNC=auto|barrier|wait|both|none (auto: barrier on HIP, none on CUDA); wait and both are for debugging only,
-// with GGML_CUDA_VMM_WAIT_MS (default 5). Without the barrier allocation the commit fails and the caller falls back to a copy.
+// with GGML_CUDA_VMM_WAIT_MS (default 5). Without the barrier allocation the commit fails (a K/V resize then falls back to a copy, a park, unpark or move fails).
 struct ggml_cuda_vmm_sync_mode {
     bool barrier;
     int  wait_ms;
@@ -1706,7 +1706,7 @@ static bool ggml_cuda_vmm_commit(ggml_cuda_vmm_arena * arena) {
         if (r_barrier != cudaSuccess) {
             (void) cudaGetLastError();
             GGML_LOG_ERROR("%s: the KFD barrier allocation failed (%d, device memory full?): %zu new mappings not committed, "
-                "the caller falls back to a copy\n", __func__, (int) r_barrier, arena->pending.size());
+                "the caller decides (a K/V resize falls back to a copy, a park, unpark or move fails)\n", __func__, (int) r_barrier, arena->pending.size());
             return false;
         }
     }

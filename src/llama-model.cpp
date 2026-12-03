@@ -2788,12 +2788,12 @@ bool llama_model::park_available() const {
     return false;
 }
 
-bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool flex_back) const {
+bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool flex_back, bool keep_prev) const {
     // park: every group (flex layers and park copies) off the device, the placement before it is kept; unpark: back to it
     // (the park copies are host buffers: the upload is a DMA from pinned memory)
     size_t moved = 0;
     bool ok = true;
-    if (!to_gpu) {
+    if (!to_gpu && !keep_prev) {
         pimpl->park_prev.clear();
     }
     pimpl->park_quiet = true;
@@ -2803,7 +2803,9 @@ bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool fl
         }
         const bool has_exps = fl.buf_idx_exps != SIZE_MAX;
         if (!to_gpu) {
-            pimpl->park_prev[il] = { fl.on_gpu, fl.exps_on_gpu };
+            if (!keep_prev) {
+                pimpl->park_prev[il] = { fl.on_gpu, fl.exps_on_gpu };
+            }
             if (has_exps && fl.exps_on_gpu) {
                 moved += flex_layer_bytes(il, LLAMA_FLEX_EXPS);
                 ok = flex_move_part(il, true, false, false) && ok;
@@ -2834,6 +2836,31 @@ bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool fl
         *bytes = moved;
     }
     return ok;
+}
+
+size_t llama_model::park_need(bool flex_back, bool parked) const {
+    // the same groups park_move(true) puts back
+    size_t need = 0;
+    for (const auto & [il, fl] : pimpl->flex) {
+        if (fl.buf_idx == SIZE_MAX || (!flex_back && !fl.park_only)) {
+            continue;
+        }
+        const bool has_exps = fl.buf_idx_exps != SIZE_MAX;
+        bool rest = fl.on_gpu;
+        bool exps = has_exps && fl.exps_on_gpu;
+        if (parked) {
+            const auto it = pimpl->park_prev.find(il);
+            rest = it == pimpl->park_prev.end() || it->second.first;
+            exps = has_exps && (it == pimpl->park_prev.end() || it->second.second);
+        }
+        if (rest) {
+            need += flex_layer_bytes(il, has_exps ? LLAMA_FLEX_REST : LLAMA_FLEX_ALL);
+        }
+        if (exps) {
+            need += flex_layer_bytes(il, LLAMA_FLEX_EXPS);
+        }
+    }
+    return need;
 }
 
 size_t llama_model::park_demoted_bytes() const {

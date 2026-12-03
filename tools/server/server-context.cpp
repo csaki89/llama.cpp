@@ -3220,7 +3220,7 @@ private:
                         } else {
                             res->success = llama_move_device(ctx_tgt, task.device.c_str());
                             if (!res->success) {
-                                res->message = "the move failed, see the server log";
+                                res->message = std::string("the move failed and was rolled back (the model is on its old device): ") + llama_move_device_error(ctx_tgt);
                             }
                         }
                         res->demoted = llama_park_demoted_bytes(ctx_tgt);
@@ -3246,6 +3246,9 @@ private:
                     } else {
                         const bool to_park = task.type == SERVER_TASK_TYPE_PARK;
                         res->success = llama_park(ctx_tgt, to_park);
+                        if (!res->success && !to_park) {
+                            res->message = std::string("the unpark failed, the model stays parked: ") + llama_move_device_error(ctx_tgt);
+                        }
                         res->demoted = llama_park_demoted_bytes(ctx_tgt);
                         res->host_uncharged = llama_backend_host_uncharged();
                         // the projector on the device: loaded again on the CPU while parked, back on the device after

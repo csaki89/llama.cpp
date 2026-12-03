@@ -270,6 +270,9 @@ public:
     // stay_host (back only): the model layers whose K/V stays in the host buffer (flex layers still off: their K/V comes back
     // with the layer, in its flex move)
     bool park_kv(bool to_host, const std::function<bool(uint32_t il)> & stay_host = nullptr);
+    // the device bytes park_kv(false, stay_host) puts back (parked), or the K/V on a device now (not parked), without the layers
+    // stay_host keeps on the host
+    size_t park_device_bytes(bool parked, const std::function<bool(uint32_t il)> & stay_host = nullptr) const;
 
     // llama_move_device: parked, the K/V goes back to the new device instead of the old one (and the flex layers' K/V moves
     // there); false if a layer is still on the old device
