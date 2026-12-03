@@ -764,12 +764,36 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
+    // a host reservation for the max size (docs/DECISIONS.md 58): its tensor is what is in use, the rest is address space
+    if (!ctxs_bufs.no_alloc) {
+        for (const auto & [ctx, buf] : ctxs_bufs) {
+            if (buf) {
+                auto & r = ret[ggml_backend_buffer_get_type(buf.get())];
+                r -= std::min(r, ggml_backend_buffer_get_size(buf.get()) - kv_buffer_in_use(buf.get()));
+            }
+        }
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
 
     return ret;
+}
+
+size_t llama_kv_cache::kv_buffer_in_use(ggml_backend_buffer_t buf) const {
+    // a host reservation for the max size (docs/DECISIONS.md 58): its tensor is what is in use, the rest is address space
+    for (size_t ikv = 0; ikv < layers.size() && ikv < dyn_host.size(); ++ikv) {
+        if (!dyn_host[ikv]) {
+            continue;
+        }
+        for (const ggml_tensor * t : { layers[ikv].k, layers[ikv].v }) {
+            if (t && t->buffer == buf) {
+                return ggml_nbytes(t);
+            }
+        }
+    }
+    return ggml_backend_buffer_get_size(buf);
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -2083,7 +2107,7 @@ size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
     for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+        size += buf ? kv_buffer_in_use(buf.get()) : 0;
     }
 
     return size;
@@ -2993,6 +3017,43 @@ bool llama_kv_cache::flex_move(int32_t il, bool to_gpu, ggml_backend_t backend, 
         return true;
     }
 
+    // a dynamic KV: through relayout (docs/DECISIONS.md 58), so the layer's K/V grows in place where it lands (on the device
+    // a VMM arena of its own, freed with it when the layer goes off; in host memory a reservation for the max size), and the
+    // move is all or nothing (a failure leaves the K/V where it was)
+    if (!legacy && dyn_max > 0) {
+        const auto itl = map_layer_ids.find(il);
+        if (itl == map_layer_ids.end()) {
+            return false;
+        }
+        ggml_backend_buffer_type_t target = fk.buft_gpu;
+        if (!to_gpu) {
+            ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            target = cpu ? ggml_backend_dev_buffer_type(cpu) : nullptr;
+            if (!target) {
+                return false;
+            }
+        }
+        const int64_t t0 = ggml_time_us();
+        relayout_target.assign(layers.size(), nullptr);
+        relayout_target[itl->second] = target;
+        relayout_targets_only = true;
+        const bool ok = relayout(get_size(), true);
+        relayout_targets_only = false;
+        relayout_target.clear();
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: layer %d: its K/V could not go to %s, it stays where it was\n", __func__, il, ggml_backend_buft_name(target));
+            return false;
+        }
+        fk.on_gpu = to_gpu;
+        fk.spare.reset();
+        const size_t ikv = itl->second;
+        LLAMA_LOG_INFO("%s: layer %d K/V moved to %s (%.2f MiB, %u cells, %s, %.1f ms)\n", __func__, il, ggml_backend_buft_name(target),
+            ggml_nbytes(layers[ikv].k) / 1048576.0 + (layers[ikv].v ? ggml_nbytes(layers[ikv].v) / 1048576.0 : 0.0), get_size(),
+            dyn_vmm[ikv] ? "grows in place (VMM)" : dyn_host[ikv] ? "grows in place (host reservation)" : "grows by copy",
+            (ggml_time_us() - t0) / 1000.0);
+        return true;
+    }
+
     const int64_t t0 = ggml_time_us();
 
     // CPU side: the device host buffer (pinned memory, the backend copies it with DMA), else the CPU buffer
@@ -3165,21 +3226,18 @@ bool llama_kv_cache::set_dynamic(uint32_t max_size, size_t chunk_bytes) {
         const uint32_t cells = (uint32_t) std::min<size_t>(vmm_chunk / vmm_row, dyn_max);
         dyn_chunk = std::max<uint32_t>(256, cells - cells % 256);
     }
-    LLAMA_LOG_INFO("%s: dynamic KV: %u -> %u cells, chunk %u cells (%.2f MiB%s); growth on the device: %zu/%zu layers in place (VMM), %zu by copy%s\n",
-        __func__, get_size(), dyn_max, dyn_chunk, dyn_chunk * per_cell / 1024.0 / 1024.0,
-        vmm_chunk > 0 ? ", one VMM chunk per section" : "", n_vmm, n_dev, n_dev - n_vmm,
-        dyn_vmm_off ? " (LLAMA_KV_NO_VMM)" : (n_vmm < n_dev ? " (no VMM on this backend/device, or flex layers)" : ""));
-    // a device layer without a growable buffer that is not a flex layer: the VMM path is off, said loudly
-    size_t n_flex = 0;
+    size_t n_host = 0, n_flex = 0;
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-        n_flex += !dyn_vmm[ikv] && layers[ikv].k->buffer && !ggml_backend_buffer_is_host(layers[ikv].k->buffer) &&
-            flex_kv_layers.count(layers[ikv].il) > 0;
+        n_host += dyn_host[ikv];
+        n_flex += flex_kv_layers.count(layers[ikv].il) > 0;
     }
-    if (n_dev > n_vmm + n_flex) {
-        LLAMA_LOG_WARN("%s: %zu device layers without a growable (VMM) K/V buffer, their K/V grows by copy: %s\n", __func__,
-            n_dev - n_vmm - n_flex, dyn_vmm_off ? "LLAMA_KV_NO_VMM is set" :
-            "the backend has no growable buffers, or it refused them (its WARN above says why)");
-    }
+    // every layer grows in place (docs/DECISIONS.md 58); one that cannot has its own WARN from relayout (where, and why)
+    const size_t n_copy = layers.size() - n_vmm - n_host;
+    LLAMA_LOG_INFO("%s: dynamic KV: %u -> %u cells, chunk %u cells (%.2f MiB%s); growth in place: %zu/%zu layers (%zu on the device in VMM sections, "
+        "%zu in host reservations; %zu flex layers among all), %zu by copy%s\n",
+        __func__, get_size(), dyn_max, dyn_chunk, dyn_chunk * per_cell / 1024.0 / 1024.0, vmm_chunk > 0 ? ", one VMM chunk per section" : "",
+        n_vmm + n_host, layers.size(), n_vmm, n_host, n_flex, n_copy, dyn_vmm_off ? " (LLAMA_KV_NO_VMM)" : "");
+    (void) n_dev;
     return true;
 }
 
@@ -3376,11 +3434,13 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
 
     const int64_t t0 = ggml_time_us();
     int64_t t_alloc = 0, t_copy = 0, t_free = 0;
-    size_t n_grow = 0, n_vmm_new = 0, n_copy = 0;
-    // park_kv (park, unpark, move): all or nothing (docs/DECISIONS.md 57): every new buffer is allocated before the first copy,
-    // a failure frees them and leaves the K/V where and as it was; a growable (VMM) buffer the device offers but cannot give
-    // fails it too, with no copy fallback
+    size_t n_grow = 0, n_vmm_new = 0, n_host_new = 0, n_copy = 0;
+    // park_kv and flex_move (park, unpark, move, a flex layer on or off): all or nothing (docs/DECISIONS.md 57): every new
+    // buffer is allocated before the first copy, a failure frees them and leaves the K/V where and as it was; a growable
+    // buffer that should be there but cannot be made fails it too, with no copy fallback
     const bool atomic = !relayout_target.empty();
+    // flex_move: only the layers with a target change, the others keep their buffers as they are
+    const bool only_targets = atomic && relayout_targets_only;
 
     // the buffers of each layer (K and V are separate in a growable layout); a buffer shared by several layers is freed at the end
     std::vector<size_t> owner(ctxs_bufs.bufs.size(), SIZE_MAX);
@@ -3397,29 +3457,75 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     if (dyn_vmm.size() != layers.size()) {
         dyn_vmm.assign(layers.size(), 0);
     }
+    if (dyn_host.size() != layers.size()) {
+        dyn_host.assign(layers.size(), 0);
+    }
     // the buffer type of each layer, read before a shrink frees buffers early
     std::vector<ggml_backend_buffer_type_t> buft_of(layers.size());
     std::vector<uint8_t> on_host(layers.size());
+    std::vector<uint8_t> keep(layers.size(), 0); // only_targets: the layer is not touched
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
         buft_of[ikv] = ggml_backend_buffer_get_type(layers[ikv].k->buffer);
         on_host[ikv] = ggml_backend_buffer_is_host(layers[ikv].k->buffer);
-        // llama_park: another buffer type for the layer (the device host buffer, or back to the device)
+        // llama_park / flex_move: another buffer type for the layer (the host, or back to the device)
         if (ikv < relayout_target.size() && relayout_target[ikv]) {
             buft_of[ikv] = relayout_target[ikv];
             on_host[ikv] = ggml_backend_buft_is_host(relayout_target[ikv]);
+        } else if (only_targets) {
+            keep[ikv] = 1;
         }
     }
 
-    // growable K/V: map more memory at the end first, for all the layers, then one commit (the mappings are not valid before it)
+    // growth in place (docs/DECISIONS.md 58): every layer of a dynamic KV with one stream; on a device a VMM section (the
+    // shared arena of the device, a flex layer its own arena so that its VRAM goes with it when it goes off), in host
+    // memory a reservation for the max size in pageable memory (the pages are committed as the rows are written)
+    const bool growable = dyn_max > 0 && n_stream == 1 && !dyn_vmm_off;
+    auto no_growth_why = [&]() -> std::string {
+        return dyn_vmm_off ? "LLAMA_KV_NO_VMM is set" : n_stream != 1 ? "the cache has several streams (a stream's rows are not at the end of its buffer)" : "";
+    };
+    // a layer that ends with an ordinary buffer although its K/V grows: why (logged per layer at the end)
+    std::vector<std::string> copy_why(layers.size());
+    auto by_copy = [&](size_t ikv, const std::string & why) {
+        if (copy_why[ikv].empty()) {
+            copy_why[ikv] = why;
+        }
+    };
+    auto is_flex = [&](size_t ikv) { return flex_kv_layers.count(layers[ikv].il) > 0; };
+    ggml_backend_buffer_type_t buft_cpu = nullptr;
+    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        buft_cpu = ggml_backend_dev_buffer_type(cpu);
+    }
+    // the room of a host reservation for the K or V of a layer at n cells
+    auto host_room = [](const ggml_tensor * t, uint32_t cells) {
+        const size_t need = t->nb[1]*cells*t->ne[2];
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(t->buffer);
+        return base && (const uint8_t *) t->data == base && ggml_backend_buffer_get_size(t->buffer) >= need;
+    };
+
+    // growable K/V: map more memory at the end first (a host reservation has it already), then the commits (the mappings
+    // are not valid before them)
     std::vector<uint8_t> grown(layers.size(), 0);
     if (n > n_old && !force) {
         const int64_t t1 = ggml_time_us();
-        std::map<ggml_backend_buffer_type_t, ggml_backend_buffer_t> buf_grown; // one grown buffer per device (arena)
+        std::vector<size_t> vmm_grown;
         for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            auto & layer = layers[ikv];
+            if (dyn_host[ikv]) {
+                bool ok = true;
+                for (const ggml_tensor * t : { layer.k, layer.v }) {
+                    ok = ok && (!t || host_room(t, n));
+                }
+                if (ok) {
+                    grown[ikv] = 1;
+                } else {
+                    dyn_host[ikv] = 0;
+                    by_copy(ikv, "its host reservation is smaller than the new size");
+                }
+                continue;
+            }
             if (!dyn_vmm[ikv]) {
                 continue;
             }
-            auto & layer = layers[ikv];
             ggml_backend_buffer_type_t buft = buft_of[ikv];
             auto grow = (ggml_backend_buffer_grow_t) kv_growable_fn(buft, "ggml_backend_buffer_grow");
             bool ok = grow != nullptr;
@@ -3430,32 +3536,29 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             }
             if (ok) {
                 grown[ikv] = 1;
-                buf_grown[buft] = layer.k->buffer;
+                vmm_grown.push_back(ikv);
             } else {
-                LLAMA_LOG_WARN("%s: layer %u: growing the K/V in place failed (VMM), falling back to a new buffer and a copy\n", __func__, layer.il);
+                by_copy(ikv, "mapping more VMM memory failed (device memory full?)");
                 dyn_vmm[ikv] = 0;
             }
         }
-        // a failed commit: the new mappings of that device are never accessed, its layers grow by copy (the old buffers go at the end)
-        for (const auto & [buft, buf] : buf_grown) {
-            auto commit = (ggml_backend_buffer_grow_commit_t) kv_growable_fn(buft, "ggml_backend_buffer_grow_commit");
-            if (commit && commit(buf)) {
+        // a commit per grown layer: the first one of an arena commits it, the next ones find nothing pending; a failed commit:
+        // the new mappings of that arena are never accessed, its layers grow by copy (the old buffers go at the end)
+        for (size_t ikv : vmm_grown) {
+            auto commit = (ggml_backend_buffer_grow_commit_t) kv_growable_fn(buft_of[ikv], "ggml_backend_buffer_grow_commit");
+            if (commit && commit(layers[ikv].k->buffer)) {
                 continue;
             }
-            LLAMA_LOG_ERROR("%s: the new K/V mappings on %s could not be committed, falling back to new buffers and a copy\n", __func__, ggml_backend_buft_name(buft));
-            for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-                if (grown[ikv] && buft_of[ikv] == buft) {
-                    grown[ikv]   = 0;
-                    dyn_vmm[ikv] = 0;
-                }
-            }
+            grown[ikv]   = 0;
+            dyn_vmm[ikv] = 0;
+            by_copy(ikv, "the new VMM mappings could not be committed");
         }
         t_alloc += ggml_time_us() - t1;
     }
 
     // growable K/V shrinking: the used cells are below n, only the whole free chunks at the top are unmapped (no allocation, no copy);
     // where unmapped chunks keep their memory (HIP), the used rows go to the host and the arena is freed (its VRAM comes back),
-    // the layer gets a new section below
+    // the layer gets a new section below; a host reservation keeps its address range (only the shape changes)
     std::vector<std::vector<uint8_t>> staged(2*layers.size());
     std::vector<uint8_t> via_host(layers.size(), 0);
     size_t n_via_host = 0;
@@ -3463,6 +3566,10 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     if (n < n_old && !force) {
         const int64_t t1 = ggml_time_us();
         for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            if (dyn_host[ikv]) {
+                grown[ikv] = 1;
+                continue;
+            }
             if (!dyn_vmm[ikv]) {
                 continue;
             }
@@ -3491,7 +3598,7 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             if (ok) {
                 grown[ikv] = 1;
             } else {
-                LLAMA_LOG_WARN("%s: layer %u: shrinking the K/V in place failed (VMM), falling back to a new buffer and a copy\n", __func__, layer.il);
+                by_copy(ikv, "unmapping the VMM chunks above the new size failed");
                 dyn_vmm[ikv] = 0;
             }
         }
@@ -3504,58 +3611,80 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         t_free += ggml_time_us() - t1;
     }
 
-    // growable layout: one arena per device for the K and V of the layers that get a new buffer here (the tested VMM pattern);
-    // the address space is virtual, so it is reserved with room for any chunk alignment (64 MiB per section)
+    // the layers that get new buffers here
+    auto rebuilt = [&](size_t ikv) { return !grown[ikv] && !keep[ikv]; };
+
+    // growable layout on a device: one arena for the non-flex layers of a device and one for each flex layer (the tested
+    // VMM pattern); the address space is virtual, so it is reserved with room for any chunk alignment (64 MiB per section)
     struct vmm_arena {
+        ggml_backend_buffer_type_t buft = nullptr;
         void * arena = nullptr;
         size_t align = 0;
         size_t next  = 0;
     };
-    std::map<ggml_backend_buffer_type_t, vmm_arena> arenas;
-    if (!dyn_vmm_off && n_stream == 1 && dyn_max > 0) {
-        std::map<ggml_backend_buffer_type_t, size_t> want;
-        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-            const auto & layer = layers[ikv];
-            if (on_host[ikv] || flex_kv_layers.count(layer.il) > 0 || grown[ikv]) {
-                continue; // host or flex layer, or a growable layer that grew in place
-            }
-            for (const ggml_tensor * t : { layer.k, layer.v }) {
-                if (t) {
-                    want[buft_of[ikv]] += t->nb[1]*dyn_max*t->ne[2] + (64u << 20);
-                }
-            }
-        }
-        for (const auto & [buft, size] : want) {
-            auto arena_new   = (ggml_backend_vmm_arena_new_t)       kv_growable_fn(buft, "ggml_backend_vmm_arena_new");
-            auto arena_align = (ggml_backend_vmm_arena_alignment_t) kv_growable_fn(buft, "ggml_backend_vmm_arena_alignment");
-            void * arena = arena_new && arena_align ? arena_new(buft, size) : nullptr;
-            if (arena) {
-                arenas[buft] = { arena, arena_align(arena), 0 };
-            } else if (atomic && arena_new && arena_align) {
-                LLAMA_LOG_ERROR("%s: no growable (VMM) arena on %s: the K/V does not go there (no copy fallback for a park, unpark or move)\n",
-                    __func__, ggml_backend_buft_name(buft));
-                for (auto & [b, ar] : arenas) {
-                    if (auto arena_free = (ggml_backend_vmm_arena_free_t) kv_growable_fn(b, "ggml_backend_vmm_arena_free")) {
-                        arena_free(ar.arena);
-                    }
-                }
-                return false;
-            }
-        }
-    }
-
-    // the creator reference of the arenas, also on the early returns; they live on with their buffers (the address range and its VRAM go with the last one)
+    std::vector<vmm_arena> arenas;
+    std::vector<size_t> arena_of(layers.size(), SIZE_MAX);
+    // the creator reference of the arenas, also on the early returns; they live on with their buffers (the address range and
+    // its VRAM go with the last one)
     struct arenas_guard {
-        std::map<ggml_backend_buffer_type_t, vmm_arena> & arenas;
+        std::vector<vmm_arena> & arenas;
         ~arenas_guard() {
-            for (auto & [buft, ar] : arenas) {
-                auto arena_free = (ggml_backend_vmm_arena_free_t) kv_growable_fn(buft, "ggml_backend_vmm_arena_free");
-                if (arena_free) {
+            for (auto & ar : arenas) {
+                auto arena_free = (ggml_backend_vmm_arena_free_t) kv_growable_fn(ar.buft, "ggml_backend_vmm_arena_free");
+                if (arena_free && ar.arena) {
                     arena_free(ar.arena);
                 }
             }
         }
     } arenas_release { arenas };
+    if (growable) {
+        // the arena key: the buffer type, and the layer for a flex layer (SIZE_MAX: the shared one)
+        typedef std::pair<ggml_backend_buffer_type_t, size_t> arena_key;
+        std::map<arena_key, size_t> want;
+        std::vector<arena_key> key_of(layers.size());
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
+            if (on_host[ikv] || !rebuilt(ikv)) {
+                continue;
+            }
+            key_of[ikv] = { buft_of[ikv], is_flex(ikv) ? ikv : SIZE_MAX };
+            for (const ggml_tensor * t : { layer.k, layer.v }) {
+                if (t) {
+                    want[key_of[ikv]] += t->nb[1]*dyn_max*t->ne[2] + (64u << 20);
+                }
+            }
+        }
+        std::map<arena_key, size_t> idx;
+        for (const auto & [key, size] : want) {
+            ggml_backend_buffer_type_t buft = key.first;
+            auto arena_new   = (ggml_backend_vmm_arena_new_t)       kv_growable_fn(buft, "ggml_backend_vmm_arena_new");
+            auto arena_align = (ggml_backend_vmm_arena_alignment_t) kv_growable_fn(buft, "ggml_backend_vmm_arena_alignment");
+            void * arena = arena_new && arena_align ? arena_new(buft, size) : nullptr;
+            if (arena) {
+                idx[key] = arenas.size();
+                arenas.push_back({ buft, arena, arena_align(arena), 0 });
+                continue;
+            }
+            const std::string why = arena_new && arena_align
+                ? format("the VMM address range of %.0f MiB on %s could not be reserved", size / 1048576.0, ggml_backend_buft_name(buft))
+                : format("%s has no growable (VMM) buffers", ggml_backend_buft_name(buft));
+            if (atomic && arena_new && arena_align) {
+                LLAMA_LOG_ERROR("%s: %s: the K/V does not go there (no copy fallback for a park, unpark, move or flex move)\n", __func__, why.c_str());
+                return false;
+            }
+            for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+                if (!on_host[ikv] && rebuilt(ikv) && key_of[ikv] == key) {
+                    by_copy(ikv, why);
+                }
+            }
+        }
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            if (!on_host[ikv] && rebuilt(ikv)) {
+                auto it = idx.find(key_of[ikv]);
+                arena_of[ikv] = it != idx.end() ? it->second : SIZE_MAX;
+            }
+        }
+    }
 
     // the sections of the layers that get a new growable buffer, then one commit per arena: no access before it
     std::vector<std::vector<ggml_backend_buffer_ptr>> bufs_section(layers.size());
@@ -3563,13 +3692,11 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         const int64_t t1 = ggml_time_us();
         for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
             const auto & layer = layers[ikv];
-            ggml_backend_buffer_type_t buft = buft_of[ikv];
-            auto it_ar = arenas.find(buft);
-            if (it_ar == arenas.end() || grown[ikv] || on_host[ikv] || flex_kv_layers.count(layer.il) > 0) {
+            if (arena_of[ikv] == SIZE_MAX) {
                 continue;
             }
-            auto & ar = it_ar->second;
-            auto arena_buffer = (ggml_backend_vmm_arena_buffer_t) kv_growable_fn(buft, "ggml_backend_vmm_arena_buffer");
+            auto & ar = arenas[arena_of[ikv]];
+            auto arena_buffer = (ggml_backend_vmm_arena_buffer_t) kv_growable_fn(ar.buft, "ggml_backend_vmm_arena_buffer");
             for (const ggml_tensor * t : { layer.k, layer.v }) {
                 if (!t) {
                     continue;
@@ -3580,31 +3707,32 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                 if (!b) {
                     bufs_section[ikv].clear();
                     if (atomic) {
-                        LLAMA_LOG_ERROR("%s: layer %u: no growable (VMM) buffer on %s: the K/V does not go there (no copy fallback for a park, unpark or move)\n",
-                            __func__, layer.il, ggml_backend_buft_name(buft));
+                        LLAMA_LOG_ERROR("%s: layer %u: no growable (VMM) buffer on %s: the K/V does not go there (no copy fallback for a park, unpark, move or flex move)\n",
+                            __func__, layer.il, ggml_backend_buft_name(ar.buft));
                         return false;
                     }
-                    LLAMA_LOG_WARN("%s: layer %u: no growable (VMM) buffer on %s, the K/V grows by copy\n", __func__, layer.il, ggml_backend_buft_name(buft));
+                    by_copy(ikv, format("no VMM section on %s (device memory full?)", ggml_backend_buft_name(ar.buft)));
                     break;
                 }
                 bufs_section[ikv].push_back(std::move(b));
             }
         }
-        // a failed commit: the sections of that device are freed unaccessed, its layers get ordinary buffers and a copy
-        for (auto & [buft, ar] : arenas) {
-            auto commit = (ggml_backend_vmm_arena_commit_t) kv_growable_fn(buft, "ggml_backend_vmm_arena_commit");
+        // a failed commit: the sections of that arena are freed unaccessed, its layers get ordinary buffers and a copy
+        for (size_t ia = 0; ia < arenas.size(); ++ia) {
+            auto & ar = arenas[ia];
+            auto commit = (ggml_backend_vmm_arena_commit_t) kv_growable_fn(ar.buft, "ggml_backend_vmm_arena_commit");
             if (commit && commit(ar.arena)) {
                 continue;
             }
             if (atomic) {
-                LLAMA_LOG_ERROR("%s: the new K/V sections on %s could not be committed: the K/V does not go there (no copy fallback for a park, unpark or move)\n",
-                    __func__, ggml_backend_buft_name(buft));
+                LLAMA_LOG_ERROR("%s: the new K/V sections on %s could not be committed: the K/V does not go there (no copy fallback for a park, unpark, move or flex move)\n",
+                    __func__, ggml_backend_buft_name(ar.buft));
                 return false;
             }
-            LLAMA_LOG_ERROR("%s: the new K/V sections on %s could not be committed, falling back to ordinary buffers and a copy\n", __func__, ggml_backend_buft_name(buft));
             for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-                if (!bufs_section[ikv].empty() && buft_of[ikv] == buft) {
+                if (arena_of[ikv] == ia && !bufs_section[ikv].empty()) {
                     bufs_section[ikv].clear();
+                    by_copy(ikv, format("the new VMM sections on %s could not be committed", ggml_backend_buft_name(ar.buft)));
                 }
             }
         }
@@ -3631,7 +3759,7 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                     continue;
                 }
                 own.push_back(ikv);
-                if (grown[ikv] || !bufs_section[ikv].empty() || arenas.count(buft_of[ikv]) > 0 || via_host[ikv] || on_host[ikv]) {
+                if (!rebuilt(ikv) || !bufs_section[ikv].empty() || arena_of[ikv] != SIZE_MAX || via_host[ikv] || on_host[ikv]) {
                     all = false;
                 }
             }
@@ -3664,7 +3792,8 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         ggml_context_ptr ctx;
         kv_layer nl;
         std::vector<ggml_backend_buffer_ptr> bufs;
-        bool vmm = false;
+        bool vmm  = false;
+        bool host = false; // a host reservation for the max size
     };
     auto prepare = [&](size_t ikv) -> std::unique_ptr<layer_new> {
         const auto & layer = layers[ikv];
@@ -3697,8 +3826,24 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             nl.k_stream.push_back(nl.k ? ggml_view_2d(ctx, nl.k, nl.k->ne[0], n, nl.k->nb[1], s*nl.k->nb[2]) : nullptr);
             nl.v_stream.push_back(nl.v ? ggml_view_2d(ctx, nl.v, nl.v->ne[0], n, nl.v->nb[1], s*nl.v->nb[2]) : nullptr);
         }
+        auto views_init = [&]() {
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                ggml_backend_view_init(nl.k_stream[s]);
+                if (nl.v_stream[s]) {
+                    ggml_backend_view_init(nl.v_stream[s]);
+                }
+            }
+        };
+        auto unalloc = [&]() {
+            for (ggml_tensor * t : { nl.k, nl.v }) {
+                if (t) {
+                    t->buffer = nullptr;
+                    t->data   = nullptr;
+                }
+            }
+        };
 
-        // on a device with growable buffers: K and V each in a section of the device's arena, sized for the max context
+        // on a device with growable buffers: K and V each in a section of its arena, sized for the max context
         std::vector<ggml_backend_buffer_ptr> & bufs_layer = p->bufs;
         if (!bufs_section[ikv].empty()) {
             size_t ib = 0;
@@ -3715,30 +3860,58 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                 bufs_layer.push_back(std::move(b));
             }
             if (bufs_layer.empty() && atomic) {
-                LLAMA_LOG_ERROR("%s: layer %u: no growable (VMM) buffer on %s: the K/V does not go there (no copy fallback for a park, unpark or move)\n",
+                LLAMA_LOG_ERROR("%s: layer %u: no growable (VMM) buffer on %s: the K/V does not go there (no copy fallback for a park, unpark, move or flex move)\n",
                     __func__, layer.il, ggml_backend_buft_name(buft));
                 return nullptr;
             }
             if (bufs_layer.empty()) {
-                // a failed growable allocation leaves the tensors unallocated
-                for (ggml_tensor * t : { nl.k, nl.v }) {
-                    if (t) {
-                        t->buffer = nullptr;
-                        t->data   = nullptr;
-                    }
-                }
-                LLAMA_LOG_WARN("%s: layer %u: no growable (VMM) buffer on %s, the K/V grows by copy\n", __func__, layer.il, ggml_backend_buft_name(buft));
+                unalloc(); // a failed growable allocation leaves the tensors unallocated
+                by_copy(ikv, "its K/V tensor does not fit its VMM section");
             } else {
-                for (uint32_t s = 0; s < n_stream; ++s) {
-                    ggml_backend_view_init(nl.k_stream[s]);
-                    if (nl.v_stream[s]) {
-                        ggml_backend_view_init(nl.v_stream[s]);
-                    }
-                }
+                views_init();
             }
         }
         p->vmm = !bufs_layer.empty();
+
+        // in host memory: K and V each in a reservation for the max context (pageable, committed as written: only the rows of
+        // the current size are cleared now); a growth then only changes their shape
+        if (bufs_layer.empty() && on_host[ikv] && growable && buft_cpu) {
+            for (ggml_tensor * t : { nl.k, nl.v }) {
+                if (!t) {
+                    continue;
+                }
+                const size_t max_bytes = t->nb[1]*dyn_max*t->ne[2];
+                ggml_backend_buffer_ptr b(ggml_backend_buft_alloc_buffer(buft_cpu, max_bytes));
+                if (!b || ggml_backend_tensor_alloc(b.get(), t, ggml_backend_buffer_get_base(b.get())) != GGML_STATUS_SUCCESS) {
+                    bufs_layer.clear();
+                    unalloc();
+                    if (atomic) {
+                        LLAMA_LOG_ERROR("%s: layer %u: the host reservation of %.0f MiB for its K/V failed: nothing moved\n", __func__, layer.il, max_bytes / 1048576.0);
+                        return nullptr;
+                    }
+                    by_copy(ikv, format("the host reservation of %.0f MiB failed", max_bytes / 1048576.0));
+                    break;
+                }
+                ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+                bufs_layer.push_back(std::move(b));
+            }
+            if (!bufs_layer.empty()) {
+                views_init();
+                p->host = true;
+            }
+        }
+
         if (bufs_layer.empty()) {
+            if (dyn_max > 0) {
+                // it grows by copy from now on: why (the WARN per layer at the end)
+                if (!growable) {
+                    by_copy(ikv, no_growth_why());
+                } else if (on_host[ikv] && !buft_cpu) {
+                    by_copy(ikv, "no CPU buffer type for a host reservation");
+                } else if (!on_host[ikv] && arena_of[ikv] == SIZE_MAX) {
+                    by_copy(ikv, format("%s has no growable (VMM) buffers", ggml_backend_buft_name(buft)));
+                }
+            }
             ggml_backend_buffer_ptr b(ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft));
             if (via_host[ikv] || staged_shared[ikv]) {
                 // the old K/V is gone (its range or the shared buffer was freed): an ordinary device buffer, else the CPU; stop
@@ -3746,8 +3919,6 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                 if (b) {
                     n_lost_vmm += via_host[ikv];
                 } else {
-                    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-                    ggml_backend_buffer_type_t buft_cpu = cpu ? ggml_backend_dev_buffer_type(cpu) : nullptr;
                     b.reset(buft_cpu ? ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft_cpu) : nullptr);
                     if (!b) {
                         GGML_ABORT("layer %u: the K/V was freed for the shrink and no buffer for %u cells could be allocated, "
@@ -3767,11 +3938,11 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         return p;
     };
 
-    // all or nothing (park_kv): the new buffers of every layer first; a failure frees them, the K/V stays as it was
+    // all or nothing (park_kv, flex_move): the new buffers of every layer first; a failure frees them, the K/V stays as it was
     std::vector<std::unique_ptr<layer_new>> prepared(layers.size());
     if (atomic) {
         for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
-            if (grown[ikv]) {
+            if (!rebuilt(ikv)) {
                 continue;
             }
             prepared[ikv] = prepare(ikv);
@@ -3788,41 +3959,37 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     size_t n_copied = 0;
     for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
         auto & layer = layers[ikv];
+        if (keep[ikv]) {
+            continue; // its buffers are carried over below
+        }
 
         // grown or shrunk in place above: the tensors keep their address and content (no transient copy), only their shape changes
         if (grown[ikv]) {
             const int64_t t1 = ggml_time_us();
-            {
-                for (ggml_tensor * t : { layer.k, layer.v }) {
-                    if (!t) {
-                        continue;
-                    }
-                    const size_t old_bytes = ggml_nbytes(t);
-                    t->ne[1] = n;
-                    t->nb[2] = t->nb[1]*n;
-                    t->nb[3] = t->nb[2]*t->ne[2];
-                    if (ggml_nbytes(t) > old_bytes) {
-                        ggml_backend_tensor_memset(t, 0, old_bytes, ggml_nbytes(t) - old_bytes);
-                    }
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (!t) {
+                    continue;
                 }
-                for (auto * views : { &layer.k_stream, &layer.v_stream }) {
-                    for (ggml_tensor * v : *views) {
-                        if (v) {
-                            v->ne[1] = n;
-                            v->nb[2] = v->nb[1]*n;
-                            v->nb[3] = v->nb[2];
-                        }
-                    }
+                const size_t old_bytes = ggml_nbytes(t);
+                t->ne[1] = n;
+                t->nb[2] = t->nb[1]*n;
+                t->nb[3] = t->nb[2]*t->ne[2];
+                if (ggml_nbytes(t) > old_bytes) {
+                    ggml_backend_tensor_memset(t, 0, old_bytes, ggml_nbytes(t) - old_bytes);
                 }
-                t_alloc += ggml_time_us() - t1;
-                for (size_t ib = 0; ib < ctxs_bufs.bufs.size(); ++ib) {
-                    if (owner[ib] == ikv && n_owners[ib] == 1) {
-                        bufs_new.emplace_back(std::move(ctxs_bufs.bufs[ib].first), std::move(ctxs_bufs.bufs[ib].second));
-                    }
-                }
-                n_grow++;
-                continue;
             }
+            for (auto * views : { &layer.k_stream, &layer.v_stream }) {
+                for (ggml_tensor * v : *views) {
+                    if (v) {
+                        v->ne[1] = n;
+                        v->nb[2] = v->nb[1]*n;
+                        v->nb[3] = v->nb[2];
+                    }
+                }
+            }
+            t_alloc += ggml_time_us() - t1;
+            n_grow++;
+            continue; // its buffers are carried over below
         }
 
         std::unique_ptr<layer_new> p = atomic ? std::move(prepared[ikv]) : prepare(ikv);
@@ -3830,9 +3997,12 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             return false;
         }
         kv_layer & nl = p->nl;
-        dyn_vmm[ikv] = p->vmm;
+        dyn_vmm[ikv]  = p->vmm;
+        dyn_host[ikv] = p->host;
         if (p->vmm) {
             n_vmm_new++;
+        } else if (p->host) {
+            n_host_new++;
         } else {
             n_copy++;
         }
@@ -3882,10 +4052,6 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         t_free += ggml_time_us() - t3;
 
         layer = nl;
-        auto itf = flex_kv_layers.find(layer.il);
-        if (itf != flex_kv_layers.end()) {
-            itf->second.buf_idx = bufs_new.size();
-        }
         bufs_new.emplace_back(std::move(p->ctx), std::move(p->bufs[0]));
         for (size_t i = 1; i < p->bufs.size(); ++i) {
             bufs_new.emplace_back(nullptr, std::move(p->bufs[i]));
@@ -3893,7 +4059,34 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     }
 
     const int64_t t4 = ggml_time_us();
-    ctxs_bufs.bufs = std::move(bufs_new); // frees the shared buffers and the old contexts
+    // the buffers the layers still use (grown in place, not touched) go over with their contexts; the rest (the old buffers
+    // of the rebuilt layers, a shared buffer none of them uses any more) are freed here
+    for (auto & cb : ctxs_bufs.bufs) {
+        if (!cb.second) {
+            continue;
+        }
+        bool used = false;
+        for (const auto & layer : layers) {
+            used = used || layer.k->buffer == cb.second.get() || (layer.v && layer.v->buffer == cb.second.get());
+        }
+        if (used) {
+            bufs_new.emplace_back(std::move(cb.first), std::move(cb.second));
+        }
+    }
+    ctxs_bufs.bufs = std::move(bufs_new);
+    // where each flex layer's K buffer is now
+    for (auto & [il, fk] : flex_kv_layers) {
+        const auto it = map_layer_ids.find(il);
+        if (it == map_layer_ids.end()) {
+            continue;
+        }
+        for (size_t ib = 0; ib < ctxs_bufs.bufs.size(); ++ib) {
+            if (ctxs_bufs.bufs[ib].second.get() == layers[it->second].k->buffer) {
+                fk.buf_idx = ib;
+                break;
+            }
+        }
+    }
 
     t_free += ggml_time_us() - t4;
 
@@ -3903,16 +4096,28 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             v_heads[s] = 0;
         }
     }
-    n_resize++;
+    if (!only_targets) {
+        n_resize++; // a flex move: the context handles it as before (its placement changed), no new reservation
+    }
 
     if (n_lost_vmm > 0 || n_on_cpu > 0) {
         LLAMA_LOG_ERROR("%s: the VMM range was freed for the shrink, but %zu of %zu layers got no new section: %zu restored by copy into "
             "ordinary device buffers, %zu kept on the CPU (no device memory; they stay there)\n", __func__,
             n_lost_vmm + n_on_cpu, n_via_host, n_lost_vmm, n_on_cpu);
     }
-    LLAMA_LOG_INFO("%s: KV %u -> %u cells (%u used, %.2f MiB copied; layers: %zu %s in place, %zu new growable, %zu new by copy; %zu with the VMM range freed), %.1f ms: alloc %.1f, copy %.1f, free %.1f\n",
-        __func__, n_old, n, n_used, n_copied / 1024.0 / 1024.0, n_grow, n < n_old ? "shrunk" : "grown", n_vmm_new, n_copy, n_via_host, (ggml_time_us() - t0) / 1000.0,
-        t_alloc / 1000.0, t_copy / 1000.0, t_free / 1000.0);
+    // a layer whose K/V grows but cannot grow in place: a WARN per layer with where its K/V is and why (no silent copy path)
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        if (dyn_max == 0 || dyn_vmm[ikv] || dyn_host[ikv] || keep[ikv]) {
+            continue;
+        }
+        const ggml_backend_buffer_t b = layers[ikv].k->buffer;
+        LLAMA_LOG_WARN("%s: layer %u: its K/V (%s, %s%s) cannot grow in place, it grows by copy: %s\n", __func__, layers[ikv].il,
+            b ? ggml_backend_buffer_name(b) : "-", b && ggml_backend_buffer_is_host(b) ? "host memory" : "device memory",
+            is_flex(ikv) ? ", a flex layer" : "", copy_why[ikv].empty() ? "no growable buffer was made for it" : copy_why[ikv].c_str());
+    }
+    if (!only_targets) LLAMA_LOG_INFO("%s: KV %u -> %u cells (%u used, %.2f MiB copied; layers: %zu %s in place, %zu new growable (%zu device, %zu host), %zu new by copy; %zu with the VMM range freed), %.1f ms: alloc %.1f, copy %.1f, free %.1f\n",
+        __func__, n_old, n, n_used, n_copied / 1024.0 / 1024.0, n_grow, n < n_old ? "shrunk" : "grown", n_vmm_new + n_host_new, n_vmm_new, n_host_new,
+        n_copy, n_via_host, (ggml_time_us() - t0) / 1000.0, t_alloc / 1000.0, t_copy / 1000.0, t_free / 1000.0);
     return true;
 }
 

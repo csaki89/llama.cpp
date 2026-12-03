@@ -311,6 +311,8 @@ private:
     uint64_t n_resize  = 0;
     bool     dyn_vmm_off = false;      // LLAMA_KV_NO_VMM=1: always the copy path
     std::vector<uint8_t> dyn_vmm;      // per layer: K and V in growable (VMM) buffers
+    std::vector<uint8_t> dyn_host;     // per layer: K and V in host reservations for the max size (grow by their shape)
+    size_t kv_buffer_in_use(ggml_backend_buffer_t buf) const; // a buffer's size, of a host reservation its tensor's
     std::function<void(uint32_t)> grow_hook;
 
     bool relayout(uint32_t n, bool force); // force: rebuild the buffers even at the same size (one per layer, growable where possible)
@@ -326,6 +328,7 @@ private:
 
     // relayout: the buffer type of each layer instead of its current one (null = keep), set by park_kv
     std::vector<ggml_backend_buffer_type_t> relayout_target;
+    bool relayout_targets_only = false; // flex_move: the layers without a target keep their buffers
     std::vector<ggml_backend_buffer_type_t> park_bufts; // the device buffer type of each layer before the park (null = was on the host)
 
     const llama_model & model;
