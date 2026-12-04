@@ -476,6 +476,7 @@ private:
     // busy the GPU is while this process has nothing queued
     void gpu_check(const char * when, const state_kv & cur);
     void park_gpu_check();
+    void gpu_hold_log(const char * when); // what this process holds on its GPU (docs/DECISIONS.md 61)
 
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)

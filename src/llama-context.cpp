@@ -5864,6 +5864,7 @@ bool llama_context::park(bool to_park) {
     if (!to_park) {
         placement_check("after the unpark");
         state_check("after the unpark", false, false);
+        gpu_hold_log("after the unpark");
         park_profile_left = park_profile_n;
         park_profile_tag  = "after the unpark: ";
         park_watch_phase  = park_watch_n > 0 ? 1 : 0;
@@ -6026,6 +6027,95 @@ static std::vector<std::string> state_list_dir(const std::string & path) {
 }
 #endif
 
+#if defined(__linux__)
+// the KFD node of a GPU by its PCI bus id: its gpu_id (empty: none) and its hardware queue slots (0: not known)
+static void state_kfd_gpu(const char * device_id, std::string & gpu_id, unsigned long long & n_hw) {
+    gpu_id.clear();
+    n_hw = 0;
+    unsigned domain = 0, location = 0;
+    if (!device_id || !llama_state_pci_location(device_id, domain, location)) {
+        return;
+    }
+    const std::string topo = "/sys/class/kfd/kfd/topology/nodes/";
+    for (const auto & n : state_list_dir(topo)) {
+        const std::string p = state_read(topo + n + "/properties");
+        unsigned long long loc = 0, dom = 0;
+        if (llama_state_prop(p, "location_id", loc) && loc == location && (!llama_state_prop(p, "domain", dom) || dom == domain)) {
+            gpu_id = llama_state_trim(state_read(topo + n + "/gpu_id"));
+            if (!llama_state_prop(p, "num_cp_queues", n_hw)) {
+                n_hw = 0;
+            }
+            return;
+        }
+    }
+}
+#endif
+
+void llama_context::gpu_hold_log(const char * when) {
+    // what this process holds on its GPU (docs/DECISIONS.md 61), for the log only: by the backend (the process's device memory
+    // as the driver counts it, our allocations, and what came with each kind of runtime object at its creation) and by the KFD
+    // (its entry in /sys/class/kfd/kfd/proc, found by the pasid, so also inside a PID namespace: VRAM and hardware queues)
+    typedef int (*get_hold_t)(ggml_backend_t, char *, size_t);
+    ggml_backend_dev_t gdev = active_device();
+    for (const auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (!dev || dev != gdev) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = reg ? (get_hold_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_hold") : nullptr;
+        char buf[1024];
+        if (!fn || fn(b.get(), buf, sizeof(buf)) <= 0) {
+            continue;
+        }
+        std::map<std::string, double> h;
+        for (const auto & [k, v] : llama_state_parse(buf, "")) {
+            h[k] = atof(v.c_str());
+        }
+        auto g = [&](const char * k) { return h.count(k) ? h[k] : 0.0; };
+        const double self = h.count("self_mib") ? h["self_mib"] : -1.0;
+        std::string kfd = "no KFD entry";
+#if defined(__linux__)
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        std::string gpu_id;
+        unsigned long long n_hw = 0;
+        state_kfd_gpu(props.device_id, gpu_id, n_hw);
+        const long long pasid = (long long) g("pasid");
+        if (!gpu_id.empty() && gpu_id != "0" && pasid > 0) {
+            const std::string procs = "/sys/class/kfd/kfd/proc/";
+            for (const auto & pid : state_list_dir(procs)) {
+                if (atoll(llama_state_trim(state_read(procs + pid + "/pasid")).c_str()) != pasid) {
+                    continue;
+                }
+                int c = 0, s = 0;
+                for (const auto & q : state_list_dir(procs + pid + "/queues/")) {
+                    const std::string qd = procs + pid + "/queues/" + q + "/";
+                    if (llama_state_trim(state_read(qd + "gpuid")) != gpu_id) {
+                        continue;
+                    }
+                    const std::string t = llama_state_trim(state_read(qd + "type"));
+                    (t == "0" || t == "compute" ? c : s)++;
+                }
+                const long long vram = atoll(state_read(procs + pid + "/vram_" + gpu_id).c_str());
+                kfd = format("KFD: %lld MiB, queues compute %d, sdma %d (of %llu hardware queue slots)", vram >> 20, c, s, n_hw);
+                break;
+            }
+        }
+#endif
+        const double ours     = g("buffers_mib") + g("vmm_mib") + g("pool_mib") + g("blas_ws_mib");
+        const double runtime  = std::max(0.0, g("base_mib")) + g("streams_mib") + g("blas_mib") + g("graphs_mib") + g("first_mib");
+        LLAMA_LOG_INFO("%s: %s: %s holds %s on the device (driver, pasid %lld); %s; ours %.0f MiB: buffers %.0f, VMM %.0f (all devices), "
+            "pool %.0f, BLAS workspaces %.0f; the runtime, measured where it was set up: %.0f MiB: init %.0f, streams %.0f (%d now), "
+            "BLAS handles %.0f (%d now), graph instances %.0f (%d now), first compute (kernel code, scratch) %.0f; other %s\n",
+            __func__, when, ggml_backend_name(b.get()), self >= 0 ? format("%.0f MiB", self).c_str() : "an unknown amount",
+            (long long) g("pasid"), kfd.c_str(), ours, g("buffers_mib"), g("vmm_mib"), g("pool_mib"), g("blas_ws_mib"), runtime,
+            g("base_mib"), g("streams_mib"), (int) g("streams"), g("blas_mib"), (int) g("blas_handles"), g("graphs_mib"),
+            (int) g("graph_instances"), g("first_mib"),
+            self >= 0 ? format("%.0f MiB (later runtime state: lazily loaded kernels, SDMA queue, scratch growth, ...)", self - ours - runtime).c_str() : "-");
+    }
+}
+
 llama_context::state_kv llama_context::state_snapshot(int n_graphs) {
     // n_graphs > 0: the counts since the last snapshot per graph (a generation window); 0: an idle snapshot, the counts are
     // only reset
@@ -6107,23 +6197,9 @@ llama_context::state_kv llama_context::state_snapshot(int n_graphs) {
         }
         add("gpu.busy", llama_state_trim(state_read(d + "gpu_busy_percent")));
 
-        unsigned domain = 0, location = 0;
         std::string gpu_id;
         unsigned long long n_hw = 0; // the hardware queue slots the KFD has on the GPU
-        if (llama_state_pci_location(props.device_id, domain, location)) {
-            const std::string topo = "/sys/class/kfd/kfd/topology/nodes/";
-            for (const auto & n : state_list_dir(topo)) {
-                const std::string p = state_read(topo + n + "/properties");
-                unsigned long long loc = 0, dom = 0;
-                if (llama_state_prop(p, "location_id", loc) && loc == location && (!llama_state_prop(p, "domain", dom) || dom == domain)) {
-                    gpu_id = llama_state_trim(state_read(topo + n + "/gpu_id"));
-                    if (!llama_state_prop(p, "num_cp_queues", n_hw)) {
-                        n_hw = 0;
-                    }
-                    break;
-                }
-            }
-        }
+        state_kfd_gpu(props.device_id, gpu_id, n_hw);
         if (!gpu_id.empty() && gpu_id != "0") {
             // every KFD process with queues or memory on this GPU (the queues of all of them share the GPU's scheduler);
             // the process ids are the host's, so "self" is known only without a PID namespace
@@ -6321,6 +6397,7 @@ void llama_context::park_gpu_check() {
     }
     LLAMA_LOG_INFO("%s: after the park: %s\n", __func__, shown.empty() ? "no device state" : llama_state_join(shown).c_str());
     gpu_check("after the park", cur);
+    gpu_hold_log("after the park");
 }
 
 ggml_backend_dev_t llama_context::active_device() const {

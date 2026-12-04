@@ -1280,13 +1280,34 @@ struct ggml_tensor_extra_gpu {
 #define USE_CUDA_GRAPH
 #endif
 
+// dual-buffer fork: what this process holds on a device, for the log only (llama.cpp docs/DECISIONS.md 61). The process's own
+// device memory as the kernel driver counts it (Linux amdgpu: the DRM fdinfo of its render node, KFD allocations included; -1
+// elsewhere), and how much of it came with each kind of runtime object, measured around its creation and destruction
+enum ggml_cuda_hold_kind {
+    GGML_CUDA_HOLD_STREAMS, // streams (the runtime's hardware queues behind them)
+    GGML_CUDA_HOLD_BLAS,    // BLAS handles (with their workspace)
+    GGML_CUDA_HOLD_GRAPHS,  // CUDA/HIP graph instances (net: created minus destroyed)
+    GGML_CUDA_HOLD_FIRST,   // the first compute of a backend, less the pool, graphs, streams and BLAS in it (kernel code, scratch)
+    GGML_CUDA_HOLD_COUNT,
+};
+int64_t ggml_cuda_vram_self(int device);
+void    ggml_cuda_hold_add(int device, int kind, int64_t bytes, int count);
+template <typename F>
+static void ggml_cuda_hold_measured(int device, int kind, int count, F && f) {
+    const int64_t v0 = ggml_cuda_vram_self(device);
+    f();
+    const int64_t v1 = v0 >= 0 ? ggml_cuda_vram_self(device) : -1;
+    ggml_cuda_hold_add(device, kind, v0 >= 0 && v1 >= 0 ? v1 - v0 : 0, count);
+}
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
         for (cudaGraphExec_t instance : instances) {
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            ggml_cuda_hold_measured(device, GGML_CUDA_HOLD_GRAPHS, -1, [&]() { CUDA_CHECK(cudaGraphExecDestroy(instance)); });
         }
     }
+    int device = 0; // where its instances are (the hold ledger)
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<cudaGraphExec_t> instances;
     size_t num_nodes = 0;
@@ -1509,6 +1530,7 @@ struct ggml_backend_cuda_context {
         auto it = cuda_graphs.find(first_node_ptr);
         if (it == cuda_graphs.end()) {
             it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
+            it->second->device = device;
         }
         it->second->last_used_time = time_now;
         return it->second.get();
@@ -1543,12 +1565,16 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context concurrent_stream_context;
 
+    bool hold_first_done = false; // the first compute is in the hold ledger (GGML_CUDA_HOLD_FIRST)
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            ggml_cuda_hold_measured(device, GGML_CUDA_HOLD_STREAMS, 1, [&]() {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            });
         }
         return streams[device][stream];
     }
@@ -1560,9 +1586,11 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
+            cudaStream_t s = stream(); // its own entry in the hold ledger
+            ggml_cuda_hold_measured(device, GGML_CUDA_HOLD_BLAS, 1, [&]() {
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
-            CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
+            CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], s));
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
             if (cublas_workspace_sizes[device] == 0) {
                 const int cc = ggml_cuda_info().devices[device].cc;
@@ -1571,6 +1599,7 @@ struct ggml_backend_cuda_context {
             CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
+            });
         }
         return cublas_handles[device][curr_stream_no];
     }
