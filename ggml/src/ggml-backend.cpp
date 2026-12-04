@@ -3113,8 +3113,10 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
 }
 
 // dual-buffer fork: a host buffer straight from the OS (anonymous mmap / VirtualAlloc): zero-filled, pageable, its pages committed
-// on the first write (the zeroing is the kernel's, nothing is written here), given back at once when it is freed; on Linux
-// transparent huge pages are asked for (MADV_HUGEPAGE: a fault maps 2 MiB where THP is on). Not registered with any device.
+// on the first write (the zeroing is the kernel's, nothing is written here), given back at once when it is freed. No madvise by
+// default: the system's THP policy applies as it is (huge pages where they are free), while MADV_HUGEPAGE makes a fault that finds
+// no free huge page wait for direct compaction and reclaim (with the default THP defrag "madvise"), which slowed a park under
+// memory pressure (llama.cpp docs/DECISIONS.md 60); GGML_CPU_RESERVE_HUGEPAGE=1 asks for it. Not registered with any device.
 // times: [0] map (us), [1] unmap (us), [2] maps, [3] unmaps, cumulative
 static std::atomic<int64_t> ggml_backend_cpu_reserve_stat[4];
 
@@ -3160,7 +3162,11 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_reserve(size_t size) {
         ptr = NULL;
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    if (ptr) {
+    static const bool hugepage = [] {
+        const char * env = getenv("GGML_CPU_RESERVE_HUGEPAGE");
+        return env && atoi(env) != 0;
+    }();
+    if (ptr && hugepage) {
         (void) madvise(ptr, size, MADV_HUGEPAGE);
     }
 #endif

@@ -312,6 +312,7 @@ private:
     bool     dyn_vmm_off = false;      // LLAMA_KV_NO_VMM=1: always the copy path
     std::vector<uint8_t> dyn_vmm;      // per layer: K and V in growable (VMM) buffers
     std::vector<uint8_t> dyn_host;     // per layer: K and V in host reservations for the max size (grow by their shape)
+    std::vector<size_t>  dyn_host_written; // per layer K, V: bytes of its host reservation that held its tensor (above: zero as mapped)
     size_t kv_buffer_in_use(ggml_backend_buffer_t buf) const; // a buffer's size, of a host reservation its tensor's
     std::function<void(uint32_t)> grow_hook;
 

@@ -3378,7 +3378,85 @@ struct kv_alloc_times {
     int64_t host_buf  = 0; // host: ordinary buffers
     int64_t host_zero = 0; // host: zeroing (new rows of a growth, ordinary buffers)
     int64_t host_wait = 0; // host: the copy waiting for the prefault of the pages it writes
+    size_t  host_zero_bytes  = 0; // host: bytes zeroed for a growth (rows of a reservation written before)
+    size_t  host_fresh_bytes = 0; // host: new rows of a growth left as they are (never written since mapped: zero)
     int64_t sum() const { return arena + sections + grow + commit + dev_buf + dev_zero + host_map + host_buf + host_zero + host_wait; }
+};
+
+// the copies of a relayout (docs/DECISIONS.md 60): how many, their sizes, the slowest one
+struct kv_copy_stats {
+    size_t  n       = 0;
+    size_t  n_host  = 0; // into host memory
+    size_t  bytes   = 0;
+    size_t  min_b   = SIZE_MAX;
+    size_t  max_b   = 0;
+    int64_t us      = 0;
+    int64_t slow_us = 0;
+    size_t  slow_b  = 0;
+    void add(size_t b, int64_t t, bool host) {
+        n++;
+        n_host += host;
+        bytes  += b;
+        min_b   = std::min(min_b, b);
+        max_b   = std::max(max_b, b);
+        us     += t;
+        if (t > slow_us) {
+            slow_us = t;
+            slow_b  = b;
+        }
+    }
+};
+
+// the kernel's memory counters (Linux /proc/vmstat, system-wide) around a relayout: what the host memory cost apart from the
+// copy itself (huge page faults and their fallbacks, direct compaction and reclaim, page migration, swap); docs/DECISIONS.md 60
+struct kv_vmstat {
+    enum { THP_FAULT, THP_FALLBACK, COMPACT_STALL, COMPACT_OK, MIGRATED, ALLOCSTALL, SCAN_DIRECT, PSWPIN, PSWPOUT, MAJFAULT, COUNT };
+    int64_t v[COUNT] = {};
+    bool ok = false;
+    void read() {
+#if defined(__linux__)
+        FILE * f = fopen("/proc/vmstat", "r");
+        if (!f) {
+            return;
+        }
+        char name[128];
+        long long x = 0;
+        while (fscanf(f, "%127s %lld", name, &x) == 2) {
+            const std::string s = name;
+            int i = -1;
+            if      (s == "thp_fault_alloc")    i = THP_FAULT;
+            else if (s == "thp_fault_fallback") i = THP_FALLBACK;
+            else if (s == "compact_stall")      i = COMPACT_STALL;
+            else if (s == "compact_success")    i = COMPACT_OK;
+            else if (s == "pgmigrate_success")  i = MIGRATED;
+            else if (s.rfind("allocstall", 0) == 0) i = ALLOCSTALL;
+            else if (s == "pgscan_direct")      i = SCAN_DIRECT;
+            else if (s == "pswpin")             i = PSWPIN;
+            else if (s == "pswpout")            i = PSWPOUT;
+            else if (s == "pgmajfault")         i = MAJFAULT;
+            if (i >= 0) {
+                v[i] += x;
+            }
+        }
+        fclose(f);
+        ok = true;
+#endif
+    }
+    // the difference since `a` as one log clause
+    std::string since(const kv_vmstat & a) const {
+        if (!ok || !a.ok) {
+            return "no kernel memory counters";
+        }
+        int64_t d[COUNT];
+        for (int i = 0; i < COUNT; ++i) {
+            d[i] = v[i] - a.v[i];
+        }
+        return format("kernel, system-wide: huge page faults %lld (fallback to small pages %lld), direct compaction %lld (%lld succeeded), "
+            "pages migrated %lld, direct reclaim %lld stalls (%lld pages scanned), swap in %lld out %lld, major faults %lld",
+            (long long) d[THP_FAULT], (long long) d[THP_FALLBACK], (long long) d[COMPACT_STALL], (long long) d[COMPACT_OK],
+            (long long) d[MIGRATED], (long long) d[ALLOCSTALL], (long long) d[SCAN_DIRECT], (long long) d[PSWPIN], (long long) d[PSWPOUT],
+            (long long) d[MAJFAULT]);
+    }
 };
 
 // the pages of fresh host areas a copy is about to write, faulted in by a few threads ahead of it: the kernel zeroes a page on
@@ -3558,6 +3636,9 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     kv_alloc_times ta;
     int64_t ht0[4] = {};
     ggml_backend_cpu_reserve_times(ht0);
+    kv_vmstat ks0;
+    ks0.read();
+    kv_copy_stats cs;
     // park_kv and flex_move (park, unpark, move, a flex layer on or off): all or nothing (docs/DECISIONS.md 57): every new
     // buffer is allocated before the first copy, a failure frees them and leaves the K/V where and as it was; a growable
     // buffer that should be there but cannot be made fails it too, with no copy fallback
@@ -3582,6 +3663,9 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
     }
     if (dyn_host.size() != layers.size()) {
         dyn_host.assign(layers.size(), 0);
+    }
+    if (dyn_host_written.size() != 2*layers.size()) {
+        dyn_host_written.assign(2*layers.size(), SIZE_MAX); // not known: a growth zeroes all its new rows
     }
     // the buffer type of each layer, read before a shrink frees buffers early
     std::vector<ggml_backend_buffer_type_t> buft_of(layers.size());
@@ -4226,7 +4310,9 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         // grown or shrunk in place above: the tensors keep their address and content (no transient copy), only their shape changes
         if (grown[ikv]) {
             const int64_t t1 = ggml_time_us();
+            int iw = 0;
             for (ggml_tensor * t : { layer.k, layer.v }) {
+                const int i = iw++;
                 if (!t) {
                     continue;
                 }
@@ -4234,10 +4320,28 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                 t->ne[1] = n;
                 t->nb[2] = t->nb[1]*n;
                 t->nb[3] = t->nb[2]*t->ne[2];
-                if (ggml_nbytes(t) > old_bytes) {
+                const size_t new_bytes = ggml_nbytes(t);
+                if (new_bytes <= old_bytes) {
+                    continue;
+                }
+                // a host reservation is zero as mapped: only the new rows it held before (a shrink in place left them as they
+                // were) are zeroed, the rest is fresh (docs/DECISIONS.md 60)
+                size_t zero_end = new_bytes;
+                if (dyn_host[ikv]) {
+                    size_t & written = dyn_host_written[2*ikv + i];
+                    zero_end = std::min(new_bytes, std::max(written, old_bytes));
+                    ta.host_fresh_bytes += new_bytes - zero_end;
+                    written = std::max(written, new_bytes);
+                }
+                if (zero_end > old_bytes) {
                     const int64_t tz = ggml_time_us();
-                    ggml_backend_tensor_memset(t, 0, old_bytes, ggml_nbytes(t) - old_bytes);
-                    (ggml_backend_buffer_is_host(t->buffer) ? ta.host_zero : ta.dev_zero) += ggml_time_us() - tz;
+                    ggml_backend_tensor_memset(t, 0, old_bytes, zero_end - old_bytes);
+                    if (ggml_backend_buffer_is_host(t->buffer)) {
+                        ta.host_zero += ggml_time_us() - tz;
+                        ta.host_zero_bytes += zero_end - old_bytes;
+                    } else {
+                        ta.dev_zero += ggml_time_us() - tz;
+                    }
                 }
             }
             for (auto * views : { &layer.k_stream, &layer.v_stream }) {
@@ -4262,6 +4366,11 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         dyn_vmm[ikv]  = p->vmm;
         dyn_host[ikv] = p->host;
         in_area[ikv] = p->area;
+        if (p->host) {
+            // a fresh reservation: only its tensor can be written from now on, above it the pages stay zero as mapped
+            dyn_host_written[2*ikv + 0] = nl.k ? ggml_nbytes(nl.k) : 0;
+            dyn_host_written[2*ikv + 1] = nl.v ? ggml_nbytes(nl.v) : 0;
+        }
         if (p->area) {
             n_area++;
         } else if (p->vmm) {
@@ -4288,7 +4397,9 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             if (via_host[ikv] || staged_shared[ikv]) {
                 const auto & h = staged[2*ikv + i];
                 if (!h.empty()) {
+                    const int64_t tc = ggml_time_us();
                     ggml_backend_tensor_set(dst, h.data(), 0, h.size());
+                    cs.add(h.size(), ggml_time_us() - tc, ggml_backend_buffer_is_host(dst->buffer));
                     n_copied += h.size();
                 }
                 continue;
@@ -4311,7 +4422,9 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
                     prefault.wait(vd.data, ggml_nbytes(&vd));
                     ta.host_wait += ggml_time_us() - tw;
                 }
+                const int64_t tc = ggml_time_us();
                 ggml_backend_tensor_copy(&vs, &vd);
+                cs.add(ggml_nbytes(&vs), ggml_time_us() - tc, ggml_backend_buffer_is_host(dst->buffer));
                 n_copied += ggml_nbytes(&vs);
             }
         }
@@ -4404,8 +4517,8 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
         return true;
     }
     const std::string parked = n_area > 0 ? format("; %zu parked in one host area of %.0f MiB", n_area, area_bytes / 1048576.0) : std::string();
-    LLAMA_LOG_INFO("%s: KV %u -> %u cells (%u used, %.2f MiB copied; layers: %zu %s in place, %zu new growable (%zu device, %zu host), %zu new by copy%s; %zu with the VMM range freed), %.1f ms: alloc %.1f, copy %.1f, free %.1f\n",
-        __func__, n_old, n, n_used, n_copied / 1024.0 / 1024.0, n_grow, n < n_old ? "shrunk" : "grown", n_vmm_new + n_host_new, n_vmm_new, n_host_new,
+    LLAMA_LOG_INFO("%s: KV %u -> %u cells (%u used, %.2f MiB copied in %zu copies; layers: %zu %s in place, %zu new growable (%zu device, %zu host), %zu new by copy%s; %zu with the VMM range freed), %.1f ms: alloc %.1f, copy %.1f, free %.1f\n",
+        __func__, n_old, n, n_used, n_copied / 1024.0 / 1024.0, cs.n, n_grow, n < n_old ? "shrunk" : "grown", n_vmm_new + n_host_new, n_vmm_new, n_host_new,
         n_copy, parked.c_str(), n_via_host, (ggml_time_us() - t0) / 1000.0, t_alloc / 1000.0, t_copy / 1000.0, t_free / 1000.0);
 
     // the alloc and free times by step (docs/DECISIONS.md 59): what this relayout spent them on, device and host apart, and the
@@ -4428,11 +4541,22 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             ms(d[KV_VT_RELEASE]), ms(d[KV_VT_ADDR_FREE]), (long long) d[KV_VT_N_UNMAP]);
     }
     LLAMA_LOG_INFO("%s: alloc %.1f ms: device: arenas %.1f, sections %.1f, growth %.1f, commits %.1f, ordinary buffers %.1f, zeroing %.1f; "
-        "host: areas mapped %.1f (%lld), ordinary buffers %.1f, zeroing %.1f, copy waiting for the prefault %.1f (%.0f MiB by %d threads, "
+        "host: areas mapped %.1f (%lld), ordinary buffers %.1f, zeroing %.1f (%.0f MiB; %.0f MiB of new rows fresh, not zeroed), copy waiting for the prefault %.1f (%.0f MiB by %d threads, "
         "%.1f ms alongside the copy); other %.1f | VMM calls (ms): %s | host areas unmapped: %.1f ms (%lld)\n", __func__,
         ms(t_alloc), ms(ta.arena), ms(ta.sections), ms(ta.grow), ms(ta.commit), ms(ta.dev_buf), ms(ta.dev_zero),
-        ms(ta.host_map), (long long) (ht1[2] - ht0[2]), ms(ta.host_buf), ms(ta.host_zero), ms(ta.host_wait), prefault.bytes / 1048576.0,
+        ms(ta.host_map), (long long) (ht1[2] - ht0[2]), ms(ta.host_buf), ms(ta.host_zero), ta.host_zero_bytes / 1048576.0, ta.host_fresh_bytes / 1048576.0, ms(ta.host_wait), prefault.bytes / 1048576.0,
         prefault.n_threads, prefault.ms(), ms(std::max<int64_t>(0, t_alloc - ta.sum())), vmm.c_str(), ms(ht1[1] - ht0[1]), (long long) (ht1[3] - ht0[3]));
+
+    // the copies (docs/DECISIONS.md 60): how many the K/V went in, their sizes and speed, the slowest one, and what the kernel
+    // did with memory meanwhile (a slow copy into host memory next to page faults, compaction, reclaim or swap shows here)
+    kv_vmstat ks1;
+    ks1.read();
+    auto gbs = [](size_t b, int64_t us) { return us > 0 ? b / (us * 1e3) : 0.0; };
+    LLAMA_LOG_INFO("%s: copy %.1f ms: %zu copies (%zu into host memory) of %.2f-%.2f MiB, %.0f MiB at %.2f GB/s, the slowest %.1f ms "
+        "(%.2f MiB, %.2f GB/s); prefault %.0f MiB at %.2f GB/s | %s\n", __func__,
+        ms(cs.us), cs.n, cs.n_host, cs.n ? cs.min_b / 1048576.0 : 0.0, cs.max_b / 1048576.0, cs.bytes / 1048576.0, gbs(cs.bytes, cs.us),
+        ms(cs.slow_us), cs.slow_b / 1048576.0, gbs(cs.slow_b, cs.slow_us), prefault.bytes / 1048576.0,
+        gbs(prefault.bytes, (int64_t) (prefault.ms() * 1000.0)), ks1.since(ks0).c_str());
     return true;
 }
 
