@@ -5923,7 +5923,10 @@ void llama_context::placement_check(const char * when) {
         const ggml_tensor * w = fw.w;
         if (!fw.on_gpu) {
             n_off++;
-            if (w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
+            // a problem only in a buffer of a GPU: a CPU buffer that is not host-addressable as is (CPU_REPACK, the
+            // repacked copy the zones keep on purpose) is the CPU's
+            ggml_backend_dev_t wdev = w->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer)) : nullptr;
+            if (w->buffer && !ggml_backend_buffer_is_host(w->buffer) && wdev && ggml_backend_dev_type(wdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                 bad(w, std::string("off the device, but in the device buffer ") + ggml_backend_buffer_name(w->buffer));
             }
             continue;

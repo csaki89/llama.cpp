@@ -174,8 +174,18 @@ struct clip_ctx {
 
     bool support_batch = false;
 
+    // dual-buffer fork, llama_park (clip_park): while parked the weights are in host memory and it computes on the CPU;
+    // the device to return to, the size of its weight buffer there, and whether its compute buffers were reserved
+    ggml_backend_dev_t park_dev      = nullptr;
+    size_t             park_dev_size = 0;
+    bool               park_warm     = false;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void *                           cb_eval_user_data = nullptr;
+
     clip_ctx(clip_context_params & ctx_params) {
         flash_attn_type = ctx_params.flash_attn_type;
+        cb_eval           = ctx_params.cb_eval;
+        cb_eval_user_data = ctx_params.cb_eval_user_data;
         no_alloc = ctx_params.no_alloc;
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
@@ -5193,6 +5203,163 @@ void clip_free(clip_ctx * ctx) {
         return;
     }
     delete ctx;
+}
+
+// dual-buffer fork, llama_park: a new scheduler for the backends of the context (the old one and its compute buffers go)
+static void clip_park_sched(clip_ctx * ctx) {
+    ctx->sched.reset();
+    ctx->sched.reset(ggml_backend_sched_new(ctx->backend_ptrs.data(), ctx->backend_buft.data(), ctx->backend_ptrs.size(), ctx->max_nodes, false, true));
+    if (ctx->cb_eval != nullptr) {
+        ggml_backend_sched_set_eval_callback(ctx->sched.get(), ctx->cb_eval, ctx->cb_eval_user_data);
+    }
+    ctx->is_allocated = false;
+}
+
+// the weights of the context, each with its offset in the weight buffer; false if one is not a plain tensor of it
+static bool clip_park_tensors(clip_ctx * ctx, std::vector<std::pair<ggml_tensor *, size_t>> & out) {
+    ggml_backend_buffer_t buf = ctx->buf.get();
+    const char * base = (const char *) ggml_backend_buffer_get_base(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx->ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(ctx->ctx_data.get(), t)) {
+        if (t->data == nullptr) {
+            continue;
+        }
+        if (t->view_src != nullptr || t->buffer != buf) {
+            LOG_ERR("%s: the weight %s is not a tensor of the weight buffer\n", __func__, t->name);
+            return false;
+        }
+        out.emplace_back(t, (size_t) ((const char *) t->data - base));
+    }
+    return true;
+}
+
+bool clip_park(clip_ctx * ctx, bool park, size_t * bytes_moved) {
+    if (bytes_moved) {
+        *bytes_moved = 0;
+    }
+    if (ctx == nullptr || !ctx->buf || ctx->no_alloc) {
+        return true;
+    }
+    const bool parked = ctx->park_dev != nullptr;
+    if (park == parked || (park && ctx->backend == ctx->backend_cpu)) {
+        return true; // there already, or never on a device
+    }
+    std::vector<std::pair<ggml_tensor *, size_t>> tensors;
+    if (!clip_park_tensors(ctx, tensors)) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft_cpu = ggml_backend_get_default_buffer_type(ctx->backend_cpu);
+    size_t moved = 0;
+
+    if (park) {
+        // the weights to host memory (as a CPU instance loads them), then the device buffer, the compute buffers and the
+        // backend go; the offsets in the buffer stay (the device alignment is a multiple of the host one)
+        ggml_backend_t dev_backend = ctx->backend;
+        ggml_backend_synchronize(dev_backend);
+        const size_t size = ggml_backend_buffer_get_size(ctx->buf.get());
+        ggml_backend_buffer_t host = ggml_backend_buft_alloc_buffer(buft_cpu, size);
+        if (host == nullptr) {
+            LOG_ERR("%s: no host memory for the %.2f MiB of the projector weights\n", __func__, size / 1048576.0);
+            return false;
+        }
+        char * base = (char *) ggml_backend_buffer_get_base(host);
+        for (auto & [t, off] : tensors) {
+            ggml_backend_tensor_get(t, base + off, 0, ggml_nbytes(t));
+            moved += ggml_nbytes(t);
+        }
+        for (auto & [t, off] : tensors) {
+            t->buffer = host;
+            t->data   = base + off;
+        }
+        ggml_backend_buffer_set_usage(host, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ctx->park_dev      = ggml_backend_get_device(dev_backend);
+        ctx->park_dev_size = size;
+        ctx->park_warm     = ctx->is_allocated;
+        ctx->buf.reset(host);
+        ctx->sched.reset();
+        ctx->backend      = ctx->backend_cpu;
+        ctx->backend_ptrs = { ctx->backend_cpu };
+        ctx->backend_buft = { buft_cpu };
+        ggml_backend_free(dev_backend);
+        clip_park_sched(ctx);
+    } else {
+        // the backend and the weights back on the device; with the compute buffers of the load reserved again when it had
+        // them; on a failure all of it goes and the context stays on the CPU as it was
+        ggml_backend_t dev_backend = ggml_backend_dev_init(ctx->park_dev, nullptr);
+        if (dev_backend == nullptr) {
+            LOG_ERR("%s: the backend of %s did not start\n", __func__, ggml_backend_dev_name(ctx->park_dev));
+            return false;
+        }
+        ggml_backend_buffer_type_t buft_dev = ggml_backend_get_default_buffer_type(dev_backend);
+        ggml_backend_buffer_t dev = ggml_backend_buft_alloc_buffer(buft_dev, ctx->park_dev_size);
+        if (dev == nullptr) {
+            LOG_ERR("%s: no device memory for the %.2f MiB of the projector weights\n", __func__, ctx->park_dev_size / 1048576.0);
+            ggml_backend_free(dev_backend);
+            return false;
+        }
+        ggml_backend_buffer_t host = ctx->buf.get();
+        char * hbase = (char *) ggml_backend_buffer_get_base(host);
+        char * dbase = (char *) ggml_backend_buffer_get_base(dev);
+        for (auto & [t, off] : tensors) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+            ggml_backend_tensor_alloc(dev, t, dbase + off);
+            ggml_backend_tensor_set(t, hbase + off, 0, ggml_nbytes(t));
+            moved += ggml_nbytes(t);
+        }
+        ggml_backend_buffer_set_usage(dev, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ctx->sched.reset();
+        ctx->backend      = dev_backend;
+        ctx->backend_ptrs = { dev_backend, ctx->backend_cpu };
+        ctx->backend_buft = { buft_dev, buft_cpu };
+        clip_park_sched(ctx);
+        bool ok = true;
+        if (ctx->park_warm) {
+            try {
+                auto batch = clip_model_loader::get_dummy_batch(*ctx);
+                ggml_cgraph * gf = clip_get_graph_builder(ctx, batch)->build();
+                ok = ggml_backend_sched_reserve(ctx->sched.get(), gf);
+            } catch (const std::exception & e) {
+                LOG_ERR("%s: %s\n", __func__, e.what());
+                ok = false;
+            }
+            ctx->is_allocated = ok;
+        }
+        if (!ok) {
+            LOG_ERR("%s: the compute buffers of the projector did not fit the device, it stays on the CPU\n", __func__);
+            ggml_backend_synchronize(dev_backend);
+            for (auto & [t, off] : tensors) {
+                t->buffer = host;
+                t->data   = hbase + off;
+            }
+            ctx->sched.reset();
+            ctx->backend      = ctx->backend_cpu;
+            ctx->backend_ptrs = { ctx->backend_cpu };
+            ctx->backend_buft = { buft_cpu };
+            ggml_backend_buffer_free(dev);
+            ggml_backend_free(dev_backend);
+            clip_park_sched(ctx);
+            return false;
+        }
+        ggml_backend_synchronize(dev_backend);
+        ctx->buf.reset(dev);
+        ctx->park_dev = nullptr;
+    }
+    if (bytes_moved) {
+        *bytes_moved = moved;
+    }
+    return true;
+}
+
+bool clip_is_parked(const clip_ctx * ctx) {
+    return ctx != nullptr && ctx->park_dev != nullptr;
+}
+
+bool clip_can_park(clip_ctx * ctx) {
+    if (ctx == nullptr || !ctx->buf || ctx->no_alloc) {
+        return true;
+    }
+    std::vector<std::pair<ggml_tensor *, size_t>> tensors;
+    return clip_park_tensors(ctx, tensors);
 }
 
 const char * clip_patch_merge_type(const struct clip_ctx * ctx) {

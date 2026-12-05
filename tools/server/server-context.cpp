@@ -1031,6 +1031,7 @@ public:
     // dual-buffer fork, llama_park: the projector parameters, to load it again on the CPU (parked) or the device (unparked)
     mtmd_context_params mparams_park = {};
     bool                mparams_park_set = false;
+    int                 mctx_park_mode   = 0; // the projector while the model is parked: 0 on its device, 1 parked in place (mtmd_park), 2 loaded again on the CPU
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
@@ -1409,6 +1410,7 @@ private:
             mparams_park.progress_callback_user_data = nullptr;
             mparams_park.warmup                      = false;
             mparams_park_set = true;
+            mctx_park_mode   = 0;
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
             init_opt.video_params.fps_target = params_base.video_fps;
@@ -3226,33 +3228,84 @@ private:
                         res->demoted = llama_park_demoted_bytes(ctx_tgt);
                         res->host_uncharged = llama_backend_host_uncharged();
                         const char * now = llama_active_device(ctx_tgt);
-                        // the projector follows the model to its new device
-                        if (res->success && now && from != now && mctx && mparams_park_set && mparams_park.use_gpu) {
-                            mtmd_context_params p = mparams_park;
-                            p.device = ggml_backend_dev_by_name(now);
-                            mtmd_free(mctx);
-                            mctx = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, p);
-                            for (auto & slot : slots) {
-                                slot.mctx = mctx;
-                            }
-                            if (!mctx) {
-                                SRV_ERR("move: loading the projector on %s failed\n", now);
-                                res->success = false;
-                                res->message = "the projector did not load on the new device";
+                        // the projector follows the model to its new device (also when the model was parked: the move unparks it)
+                        if (res->success && now && (from != now || mctx_park_mode != 0) && mctx && mparams_park_set && mparams_park.use_gpu) {
+                            if (from == now && mctx_park_mode == 1 && mtmd_park(mctx, false, nullptr) == 0) {
+                                SRV_INF("move: the projector is on %s now, in place\n", now);
                             } else {
-                                SRV_INF("move: the projector is on %s now\n", now);
+                                mtmd_context_params p = mparams_park;
+                                p.device = ggml_backend_dev_by_name(now);
+                                mtmd_free(mctx);
+                                mctx = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, p);
+                                for (auto & slot : slots) {
+                                    slot.mctx = mctx;
+                                }
+                                if (!mctx) {
+                                    SRV_ERR("move: loading the projector on %s failed\n", now);
+                                    res->success = false;
+                                    res->message = "the projector did not load on the new device";
+                                } else {
+                                    SRV_INF("move: the projector is on %s now\n", now);
+                                }
                             }
+                            mctx_park_mode = 0;
                         }
                     } else {
                         const bool to_park = task.type == SERVER_TASK_TYPE_PARK;
-                        res->success = llama_park(ctx_tgt, to_park);
-                        if (!res->success && !to_park) {
-                            res->message = std::string("the unpark failed, the model stays parked: ") + llama_move_device_error(ctx_tgt);
+                        const bool mm = mctx && mparams_park_set && mparams_park.use_gpu;
+                        // how the projector leaves the device: in place (its weights to host memory and back, no reload),
+                        // unless a slot keeps an audio stream, a realtime or a TTS state of it (they live on its device) or the
+                        // projector has an audio generation part: then it is loaded again on the CPU; the unpark undoes the same way
+                        int mm_mode = 0; // what this task does with it: 0 nothing, 1 in place, 2 loaded again
+                        if (mm && to_park && mctx_park_mode == 0) {
+                            bool mm_states = false;
+                            for (const server_slot & slot : slots) {
+                                mm_states = mm_states || slot.audio_stream || slot.rt || slot.tts.is_supported();
+                            }
+                            mm_mode = mm_states ? 2 : 1;
+                        } else if (mm && !to_park) {
+                            mm_mode = mctx_park_mode;
+                        }
+                        size_t mm_bytes = 0;
+                        double mm_ms    = 0.0;
+                        bool   mm_ok    = true;
+                        if (mm_mode == 1) {
+                            // first the projector: at the unpark its device memory is back before the flex layers of the model
+                            // take the free memory (as at the load); a failure leaves the model where it is
+                            const int64_t t_mm = ggml_time_us();
+                            const int32_t rc = mtmd_park(mctx, to_park, &mm_bytes);
+                            mm_ms = (ggml_time_us() - t_mm) / 1000.0;
+                            if (rc == 1 && to_park) {
+                                mm_mode = 2; // not in place for this projector: loaded again
+                            } else if (rc != 0) {
+                                mm_ok = false;
+                            }
+                        }
+                        if (!mm_ok) {
+                            res->success = false;
+                            res->message = to_park ? "the park failed: the projector did not go to host memory, the model stays on the device"
+                                                   : "the unpark failed, the model stays parked: the projector did not fit back on the device";
+                            SRV_ERR("park: %s\n", res->message.c_str());
+                        } else {
+                            res->success = llama_park(ctx_tgt, to_park);
+                            if (!res->success && !to_park) {
+                                res->message = std::string("the unpark failed, the model stays parked: ") + llama_move_device_error(ctx_tgt);
+                            }
+                            if (mm_mode == 1) {
+                                if (res->success) {
+                                    mctx_park_mode = to_park ? 1 : 0;
+                                    SRV_INF("park: the projector is on the %s now, in place (no reload): %.2f MiB of weights copied in %.1f ms\n",
+                                        to_park ? "CPU" : "device", mm_bytes / 1048576.0, mm_ms);
+                                } else if (mtmd_park(mctx, !to_park, nullptr) != 0) {
+                                    // the model did not move: the projector goes back where it was
+                                    SRV_ERR("park: the projector did not go back to the %s after the failed %s\n", to_park ? "device" : "CPU", to_park ? "park" : "unpark");
+                                }
+                            }
                         }
                         res->demoted = llama_park_demoted_bytes(ctx_tgt);
                         res->host_uncharged = llama_backend_host_uncharged();
-                        // the projector on the device: loaded again on the CPU while parked, back on the device after
-                        if (res->success && mctx && mparams_park_set && mparams_park.use_gpu) {
+                        // loaded again: on the CPU while parked, back on the device after
+                        if (res->success && mm_mode == 2) {
                             mtmd_context_params p = mparams_park;
                             p.use_gpu = !to_park;
                             const int64_t t_mm = ggml_time_us();
@@ -3272,10 +3325,14 @@ private:
                                 for (auto & slot : slots) {
                                     slot.mctx = mctx;
                                 }
-                                SRV_INF("park: the projector is on the %s now (%.1f ms)\n", to_park ? "CPU" : "device", (ggml_time_us() - t_mm) / 1000.0);
+                                mctx_park_mode = to_park ? 2 : 0;
+                                SRV_INF("park: the projector is on the %s now, loaded again from the file (%.1f ms)\n", to_park ? "CPU" : "device", (ggml_time_us() - t_mm) / 1000.0);
                             } else {
                                 SRV_ERR("park: loading the projector on the %s failed%s\n", to_park ? "CPU" : "device", to_park ? ", it stays on the device" : "");
                                 res->success = to_park; // without a projector after an unpark the media requests fail
+                                if (!to_park) {
+                                    mctx_park_mode = 0;
+                                }
                             }
                         }
                     }

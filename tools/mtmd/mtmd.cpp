@@ -1307,6 +1307,38 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
+int32_t mtmd_park(mtmd_context * ctx, bool park, size_t * bytes_moved) {
+    if (bytes_moved) {
+        *bytes_moved = 0;
+    }
+    if (ctx == nullptr) {
+        return 0;
+    }
+    if (ctx->ctx_gen_a != nullptr) {
+        return 1; // its generation states live on the device beside it
+    }
+    if (!clip_can_park(ctx->ctx_v) || !clip_can_park(ctx->ctx_a)) {
+        return 1; // a weight outside its weight buffer: not in place
+    }
+    clip_ctx * parts[] = { ctx->ctx_v, ctx->ctx_a };
+    size_t moved = 0;
+    for (size_t i = 0; i < 2; i++) {
+        size_t b = 0;
+        if (!clip_park(parts[i], park, &b)) {
+            // the parts done go back: all or nothing
+            for (size_t j = 0; j < i; j++) {
+                clip_park(parts[j], !park, nullptr);
+            }
+            return -1;
+        }
+        moved += b;
+    }
+    if (bytes_moved) {
+        *bytes_moved = moved;
+    }
+    return 0;
+}
+
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {

@@ -147,6 +147,12 @@ MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
+// dual-buffer fork, llama_park: the projector's device part in place, without loading it again. park: its weights to
+// host memory, its device buffers and GPU backend freed (it computes on the CPU while parked); unpark: back on the device
+// it came from, with the compute buffers it had. All or nothing: returns 0 done, 1 not possible for this projector
+// (an audio generation part, or a weight outside its weight buffer; nothing changed), -1 failed (nothing changed). bytes_moved: the weights copied
+MTMD_API int32_t mtmd_park(mtmd_context * ctx, bool park, size_t * bytes_moved);
+
 // whether we need to set non-causal mask before llama_decode
 // if chunk is nullptr, we assume the default case where chunk is an image chunk
 MTMD_API bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk);

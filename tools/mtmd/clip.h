@@ -75,6 +75,13 @@ int clip_get_image_max_tokens(const struct clip_ctx * ctx);
 
 void clip_free(struct clip_ctx * ctx);
 
+// dual-buffer fork, llama_park: park = the weights to host memory, the device buffers and the GPU backend freed (it
+// computes on the CPU); unpark = back on the same device. False (nothing changed) on a failure; bytes_moved: the weights copied
+bool clip_park(struct clip_ctx * ctx, bool park, size_t * bytes_moved);
+bool clip_is_parked(const struct clip_ctx * ctx);
+// whether clip_park can move its weights (each a plain tensor of its weight buffer)
+bool clip_can_park(struct clip_ctx * ctx);
+
 // TODO: should be enum, not string
 const char * clip_patch_merge_type(const struct clip_ctx * ctx);
 
