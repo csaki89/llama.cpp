@@ -1292,6 +1292,20 @@ enum ggml_cuda_hold_kind {
 };
 int64_t ggml_cuda_vram_self(int device);
 void    ggml_cuda_hold_add(int device, int kind, int64_t bytes, int count);
+
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 63): the cumulative cost of the runtime state made on a device (graph
+// instances, BLAS handles, pool growth): a park releases it, the log shows what making it again cost after the unpark
+enum ggml_cuda_rebuild_kind {
+    GGML_CUDA_REBUILD_INST_N, GGML_CUDA_REBUILD_INST_US,
+    GGML_CUDA_REBUILD_BLAS_N, GGML_CUDA_REBUILD_BLAS_US,
+    GGML_CUDA_REBUILD_POOL_N, GGML_CUDA_REBUILD_POOL_BYTES, GGML_CUDA_REBUILD_POOL_US,
+    GGML_CUDA_REBUILD_COUNT,
+};
+void ggml_cuda_rebuild_add(int device, int kind, int64_t value);
+
+// the most graph instances a backend keeps (GGML_CUDA_GRAPH_MAX_INSTANCES, default 256, 0: no limit); above it the graphs
+// idle for at least a second go, least recently used first
+int ggml_cuda_graph_max_instances();
 template <typename F>
 static void ggml_cuda_hold_measured(int device, int kind, int count, F && f) {
     const int64_t v0 = ggml_cuda_vram_self(device);
@@ -1531,9 +1545,53 @@ struct ggml_backend_cuda_context {
         if (it == cuda_graphs.end()) {
             it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
             it->second->device = device;
+            graph_limit(first_node_ptr, time_now);
         }
         it->second->last_used_time = time_now;
         return it->second.get();
+    }
+
+    // dual-buffer fork (DECISIONS 63): the instances of all graphs stay within ggml_cuda_graph_max_instances(); above it the
+    // graphs idle for at least a second go, least recently used first (the ones a token uses are newer, so no capture
+    // thrash); their launches are waited for first
+    int64_t graph_evicted = 0;
+    void graph_limit(const void * keep, int64_t time_now) {
+        const int cap = ggml_cuda_graph_max_instances();
+        if (cap <= 0) {
+            return;
+        }
+        size_t total = 0;
+        for (const auto & [key, graph] : cuda_graphs) {
+            total += graph->instances.size();
+        }
+        if (total <= (size_t) cap) {
+            return;
+        }
+        std::vector<std::pair<int64_t, const void *>> idle;
+        for (const auto & [key, graph] : cuda_graphs) {
+            if (key != keep && !graph->instances.empty() && time_now - graph->last_used_time >= 1'000'000) {
+                idle.emplace_back(graph->last_used_time, key);
+            }
+        }
+        if (idle.empty()) {
+            return;
+        }
+        std::sort(idle.begin(), idle.end());
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (streams[device][s] != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(streams[device][s]));
+            }
+        }
+        const size_t target = (size_t) cap * 3 / 4; // some room, not one eviction per new graph
+        for (const auto & [t, key] : idle) {
+            if (total <= target) {
+                break;
+            }
+            auto git = cuda_graphs.find(key);
+            total -= git->second->instances.size();
+            graph_evicted += (int64_t) git->second->instances.size();
+            cuda_graphs.erase(git);
+        }
     }
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
@@ -1587,6 +1645,7 @@ struct ggml_backend_cuda_context {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             cudaStream_t s = stream(); // its own entry in the hold ledger
+            const int64_t t_blas = ggml_time_us();
             ggml_cuda_hold_measured(device, GGML_CUDA_HOLD_BLAS, 1, [&]() {
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
@@ -1600,6 +1659,8 @@ struct ggml_backend_cuda_context {
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
             });
+            ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_BLAS_N, 1);
+            ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_BLAS_US, ggml_time_us() - t_blas);
         }
         return cublas_handles[device][curr_stream_no];
     }

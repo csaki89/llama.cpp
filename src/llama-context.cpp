@@ -2561,6 +2561,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     park_watch_step(ubatch.n_tokens);
+    if (park_rebuild_left > 0 && --park_rebuild_left == 0) {
+        park_rebuild_log();
+    }
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -5682,6 +5685,9 @@ size_t llama_context::park_drop_demoted() {
     return freed;
 }
 
+// the hold figures of a backend by key (below)
+static std::map<std::string, std::string> llama_hold_query(ggml_backend_t b);
+
 bool llama_context::park(bool to_park) {
     if (to_park == parked) {
         return true;
@@ -5711,9 +5717,15 @@ bool llama_context::park(bool to_park) {
     if (parts.kv) {
         kvs.push_back(parts.kv);
     }
+    // the recurrent state of a hybrid model goes with the K/V (its whole device buffers, docs/DECISIONS.md 63)
+    std::vector<llama_memory_recurrent *> rss;
+    std::vector<llama_memory_recurrent *> rss_back; // unpark: the states already on the device (a rollback takes them back)
+    size_t rs_bytes = 0;
     for (const auto & [name, part] : parts.fixed) {
         if (auto * kv = dynamic_cast<llama_kv_cache *>(part)) {
             kvs.push_back(kv);
+        } else if (auto * rs = dynamic_cast<llama_memory_recurrent *>(part)) {
+            rss.push_back(rs);
         } else {
             LLAMA_LOG_WARN("%s: the %s stays where it is\n", __func__, name);
         }
@@ -5747,6 +5759,14 @@ bool llama_context::park(bool to_park) {
         for (auto * kv : kvs) {
             ok = kv->park_kv(true) && ok;
         }
+        // the recurrent state: without host memory for it, it stays on the device (as before; the CPU then reads it there)
+        for (auto * rs : rss) {
+            size_t b = 0;
+            if (!rs->park_rs(true, &b)) {
+                LLAMA_LOG_WARN("%s: the recurrent state stays on the device\n", __func__);
+            }
+            rs_bytes += b;
+        }
         t2 = ggml_time_us();
         // no op offload while parked: the device is not used at all
         park_op_offload    = cparams.op_offload;
@@ -5777,6 +5797,19 @@ bool llama_context::park(bool to_park) {
                 kvs_back.push_back(kv);
             } else {
                 park_error = format("the K/V did not fit %s", dev ? ggml_backend_dev_name(dev) : "the device");
+            }
+        }
+        for (auto * rs : rss) {
+            if (!ok) {
+                break;
+            }
+            size_t b = 0;
+            ok = rs->park_rs(false, &b);
+            if (ok) {
+                rss_back.push_back(rs);
+                rs_bytes += b;
+            } else {
+                park_error = format("the recurrent state did not fit %s", dev ? ggml_backend_dev_name(dev) : "the device");
             }
         }
         if (ok && park_test_fail("kv")) {
@@ -5815,6 +5848,11 @@ bool llama_context::park(bool to_park) {
         for (auto * kv : kvs_back) {
             kv->park_kv(true);
         }
+        for (auto * rs : rss_back) {
+            if (!rs->park_rs(true)) {
+                LLAMA_LOG_WARN("%s: rollback: the recurrent state stays on the device\n", __func__);
+            }
+        }
         model.park_move(false, nullptr, false, true, true);
         sched_need_reserve = true;
     }
@@ -5852,16 +5890,28 @@ bool llama_context::park(bool to_park) {
         zones_log_state("unpark rolled back");
         return false;
     }
-    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB in %.1f ms, scheduler %.1f ms%s; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
+    LLAMA_LOG_INFO("%s: %s%s: weights %.2f MiB in %.1f ms (%.2f GB/s), K/V %.2f MiB%s in %.1f ms, scheduler %.1f ms%s; device free: driver %.0f -> %.0f MiB, sysfs %s -> %s MiB\n",
         __func__, to_park ? "parked" : "unparked", ok ? "" : " (with errors)",
         w_bytes / 1048576.0, (t1 - t0) / 1000.0, t1 > t0 ? w_bytes / 1e3 / (double) (t1 - t0) : 0.0,
-        kv_bytes / 1048576.0, (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
+        kv_bytes / 1048576.0, rss.empty() ? "" : format(" and recurrent state %.2f MiB", rs_bytes / 1048576.0).c_str(), (t2 - t1) / 1000.0, (t3 - t2) / 1000.0, flex_back.c_str(), drv0 / 1048576.0, drv1 / 1048576.0,
         sys0 ? std::to_string(sys0 >> 20).c_str() : "-", sys1 ? std::to_string(sys1 >> 20).c_str() : "-");
     zones_log_state(to_park ? "parked" : "unparked");
     if (to_park) {
+        park_release_runtime();
+        park_rebuild_left = 0;
         park_gpu_check();
     }
     if (!to_park) {
+        // the cost of the runtime state made again comes from the counters of the first graphs (park_rebuild_log)
+        park_rebuild_ref.clear();
+        for (const auto & b : backends) {
+            for (const auto & [k, v] : llama_hold_query(b.get())) {
+                if (k.rfind("rb_", 0) == 0) {
+                    park_rebuild_ref[std::string(ggml_backend_name(b.get())) + "/" + k] = atof(v.c_str());
+                }
+            }
+        }
+        park_rebuild_left = park_rebuild_graphs;
         placement_check("after the unpark");
         state_check("after the unpark", false, false);
         gpu_hold_log("after the unpark");
@@ -6067,13 +6117,17 @@ void llama_context::gpu_hold_log(const char * when) {
         }
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto fn = reg ? (get_hold_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_hold") : nullptr;
-        char buf[1024];
+        char buf[2048];
         if (!fn || fn(b.get(), buf, sizeof(buf)) <= 0) {
             continue;
         }
         std::map<std::string, double> h;
+        std::string buf_top = "-";
         for (const auto & [k, v] : llama_state_parse(buf, "")) {
             h[k] = atof(v.c_str());
+            if (k == "buf_top") {
+                buf_top = v;
+            }
         }
         auto g = [&](const char * k) { return h.count(k) ? h[k] : 0.0; };
         const double self = h.count("self_mib") ? h["self_mib"] : -1.0;
@@ -6108,14 +6162,104 @@ void llama_context::gpu_hold_log(const char * when) {
 #endif
         const double ours     = g("buffers_mib") + g("vmm_mib") + g("pool_mib") + g("blas_ws_mib");
         const double runtime  = std::max(0.0, g("base_mib")) + g("streams_mib") + g("blas_mib") + g("graphs_mib") + g("first_mib");
-        LLAMA_LOG_INFO("%s: %s: %s holds %s on the device (driver, pasid %lld); %s; ours %.0f MiB: buffers %.0f, VMM %.0f (all devices), "
+        // DECISIONS 63: the buffers (and the VMM mappings) by what the model knows of them on this device; the rest is not the
+        // model's (a projector, another context of the process, ...)
+        auto dev_bytes = [&](const std::map<ggml_backend_buffer_type_t, size_t> & m) {
+            size_t res = 0;
+            for (const auto & [buft, size] : m) {
+                if (ggml_backend_buft_get_device(buft) == dev && !ggml_backend_buft_is_host(buft)) {
+                    res += size;
+                }
+            }
+            return res / 1048576.0;
+        };
+        const double m_weights = dev_bytes(model.memory_breakdown());
+        const double m_memory  = memory ? dev_bytes(memory->memory_breakdown()) : 0.0;
+        double m_compute = 0.0;
+        for (const auto & bb : backends) {
+            if (sched && ggml_backend_get_device(bb.get()) == dev) {
+                m_compute += ggml_backend_sched_get_buffer_size(sched.get(), bb.get()) / 1048576.0;
+            }
+        }
+        double m_other = 0.0; // the layer input and the output buffers where they are on the device
+        for (ggml_backend_buffer_t ob : { buf_layer_inp_dev.get(), buf_output.get() }) {
+            if (ob && !ggml_backend_buffer_is_host(ob) && ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ob)) == dev) {
+                m_other += ggml_backend_buffer_get_size(ob) / 1048576.0;
+            }
+        }
+        const double m_known = m_weights + m_memory + m_compute + m_other;
+        const std::string bufs = format("buffers %.0f (%d: weights %.0f, compute %.0f, other %.0f; largest %s MiB; the model's: weights %.0f, "
+            "K/V and recurrent state %.0f, compute %.0f, layer input and output %.0f; not the model's (with VMM): %.0f)",
+            g("buffers_mib"), (int) g("buf_n"), g("buf_weights_mib"), g("buf_compute_mib"), g("buf_other_mib"), buf_top.c_str(),
+            m_weights, m_memory, m_compute, m_other, std::max(0.0, g("buffers_mib") + g("vmm_mib") - m_known));
+        LLAMA_LOG_INFO("%s: %s: %s holds %s on the device (driver, pasid %lld); %s; ours %.0f MiB: %s, VMM %.0f (all devices), "
             "pool %.0f, BLAS workspaces %.0f; the runtime, measured where it was set up: %.0f MiB: init %.0f, streams %.0f (%d now), "
-            "BLAS handles %.0f (%d now), graph instances %.0f (%d now), first compute (kernel code, scratch) %.0f; other %s\n",
+            "BLAS handles %.0f (%d now), graph instances %.0f (%d now, %d evicted by the limit), first compute (kernel code, scratch) %.0f; other %s\n",
             __func__, when, ggml_backend_name(b.get()), self >= 0 ? format("%.0f MiB", self).c_str() : "an unknown amount",
-            (long long) g("pasid"), kfd.c_str(), ours, g("buffers_mib"), g("vmm_mib"), g("pool_mib"), g("blas_ws_mib"), runtime,
+            (long long) g("pasid"), kfd.c_str(), ours, bufs.c_str(), g("vmm_mib"), g("pool_mib"), g("blas_ws_mib"), runtime,
             g("base_mib"), g("streams_mib"), (int) g("streams"), g("blas_mib"), (int) g("blas_handles"), g("graphs_mib"),
-            (int) g("graph_instances"), g("first_mib"),
+            (int) g("graph_instances"), (int) g("graph_evicted"), g("first_mib"),
             self >= 0 ? format("%.0f MiB (later runtime state: lazily loaded kernels, SDMA queue, scratch growth, ...)", self - ours - runtime).c_str() : "-");
+    }
+}
+
+// the hold figures of a backend (ggml_backend_get_hold) by key; empty where the backend has none
+static std::map<std::string, std::string> llama_hold_query(ggml_backend_t b) {
+    std::map<std::string, std::string> res;
+    typedef int (*get_hold_t)(ggml_backend_t, char *, size_t);
+    ggml_backend_dev_t dev = ggml_backend_get_device(b);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (get_hold_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_hold") : nullptr;
+    char buf[2048];
+    if (fn && fn(b, buf, sizeof(buf)) > 0) {
+        for (const auto & [k, v] : llama_state_parse(buf, "")) {
+            res[k] = v;
+        }
+    }
+    return res;
+}
+
+void llama_context::park_release_runtime() {
+    typedef int (*release_t)(ggml_backend_t, char *, size_t);
+    for (const auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = reg ? (release_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_release") : nullptr;
+        char buf[256];
+        if (!fn || fn(b.get(), buf, sizeof(buf)) <= 0) {
+            continue;
+        }
+        std::map<std::string, double> r;
+        for (const auto & [k, v] : llama_state_parse(buf, "")) {
+            r[k] = atof(v.c_str());
+        }
+        LLAMA_LOG_INFO("%s: park: %s: the runtime state released (it comes back at its first use after the unpark): graph instances %.0f, "
+            "pool %.0f MiB, BLAS handles %.0f, in %.1f ms\n", __func__, ggml_backend_name(b.get()), r["graph_instances"], r["pool_mib"],
+            r["blas_handles"], r["us"] / 1000.0);
+    }
+}
+
+void llama_context::park_rebuild_log() {
+    for (const auto & b : backends) {
+        const auto q = llama_hold_query(b.get());
+        if (q.empty()) {
+            continue;
+        }
+        const std::string name = ggml_backend_name(b.get());
+        auto d = [&](const char * k) {
+            const auto it = q.find(k);
+            const double now = it != q.end() ? atof(it->second.c_str()) : 0.0;
+            const auto ref = park_rebuild_ref.find(name + "/" + k);
+            return now - (ref != park_rebuild_ref.end() ? ref->second : 0.0);
+        };
+        LLAMA_LOG_INFO("%s: unpark: %s: the runtime state the park released, made again in the first %d graphs after the unpark: "
+            "graph instances %.0f (%.1f ms), pool growth %.0f (%.0f MiB, %.1f ms), BLAS handles %.0f (%.1f ms); a BLAS handle comes "
+            "with the first BLAS call (a prompt)\n", __func__, name.c_str(), park_rebuild_graphs,
+            d("rb_inst_n"), d("rb_inst_us") / 1000.0, d("rb_pool_n"), d("rb_pool_bytes") / 1048576.0, d("rb_pool_us") / 1000.0,
+            d("rb_blas_n"), d("rb_blas_us") / 1000.0);
     }
 }
 
@@ -6441,6 +6585,11 @@ size_t llama_context::move_need() const {
     auto stay_host = [&](uint32_t il) { return by_budget && model.flex_whole((int) il); };
     for (auto * kv : kvs) {
         need += kv->park_device_bytes(parked, stay_host);
+    }
+    for (const auto & [name, part] : parts.fixed) {
+        if (const auto * rs = dynamic_cast<const llama_memory_recurrent *>(part)) {
+            need += rs->park_device_bytes();
+        }
     }
     if (parked) {
         need += park_compute;

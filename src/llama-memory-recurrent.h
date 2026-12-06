@@ -55,6 +55,13 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // dual-buffer fork, llama_park: park = the state's device buffers to fresh host memory (whole, the rows of the rollback
+    // snapshots too), the device buffers freed; unpark = back into new buffers of the same types. All or nothing: false
+    // leaves everything as it was. bytes: the bytes copied
+    bool   park_rs(bool to_park, size_t * bytes = nullptr);
+    // the device bytes of the state: now, or parked what the unpark puts back
+    size_t park_device_bytes() const;
+
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
     // find a contiguous slot of memory cells and emplace the ubatch there
@@ -127,6 +134,10 @@ private:
 
     // ggml contexts for the RS cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // parked (park_rs): per entry of ctxs_bufs the device buffer type it came from (nullptr: a host buffer, not moved)
+    std::vector<ggml_backend_buffer_type_t> park_bufts;
+    std::vector<size_t>                     park_sizes;
 
     // true if no layers - can happen if the layer filter removes all layers
     bool is_empty() const;

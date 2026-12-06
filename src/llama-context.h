@@ -477,6 +477,13 @@ private:
     void gpu_check(const char * when, const state_kv & cur);
     void park_gpu_check();
     void gpu_hold_log(const char * when); // what this process holds on its GPU (docs/DECISIONS.md 61)
+    // DECISIONS 63: at the park the runtime state of the GPU backends goes (graph instances, pools, BLAS handles); after the
+    // unpark it comes back at its first use, and the log shows what that cost in the first graphs
+    void park_release_runtime();
+    void park_rebuild_log();
+    static constexpr int park_rebuild_graphs = 4;
+    int  park_rebuild_left = 0;
+    std::map<std::string, double> park_rebuild_ref;
 
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)
