@@ -1303,7 +1303,7 @@ enum ggml_cuda_rebuild_kind {
 };
 void ggml_cuda_rebuild_add(int device, int kind, int64_t value);
 
-// the most graph instances a backend keeps (GGML_CUDA_GRAPH_MAX_INSTANCES, default 0: no limit, DECISIONS 64); above it the
+// the most graph instances a backend keeps (GGML_CUDA_GRAPH_MAX_INSTANCES, default 256, 0: no limit, DECISIONS 65); above it the
 // graphs idle for at least a second go, least recently used first, after the device is waited for
 int ggml_cuda_graph_max_instances();
 template <typename F>
