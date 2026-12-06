@@ -269,6 +269,7 @@ public:
     // (growable sections again where possible); a full relayout at the current size, the used rows are copied
     // stay_host (back only): the model layers whose K/V stays in the host buffer (flex layers still off: their K/V comes back
     // with the layer, in its flex move)
+    // the cache's other device buffers (rotation matrices) go with it whole (docs/DECISIONS.md 64)
     bool park_kv(bool to_host, const std::function<bool(uint32_t il)> & stay_host = nullptr);
     // the device bytes park_kv(false, stay_host) puts back (parked), or the K/V on a device now (not parked), without the layers
     // stay_host keeps on the host
@@ -326,6 +327,9 @@ private:
         ggml_backend_buffer_ptr spare = nullptr; // host buffer kept after the layer went back, reused when it goes off again
     };
     std::map<int32_t, flex_kv> flex_kv_layers;
+
+    // park_kv without the rotation matrices: the K/V cells of every layer
+    bool park_kv_cells(bool to_host, const std::function<bool(uint32_t il)> & stay_host);
 
     // relayout: the buffer type of each layer instead of its current one (null = keep), set by park_kv
     std::vector<ggml_backend_buffer_type_t> relayout_target;

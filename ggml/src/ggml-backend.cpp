@@ -21,7 +21,9 @@
 #include <string.h>
 #include <algorithm>
 #include <string>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __APPLE__
@@ -239,6 +241,18 @@ ggml_backend_dev_t ggml_backend_buft_get_device(ggml_backend_buffer_type_t buft)
 
 // backend buffer
 
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 64): the live buffers of the process and the owner scope of the thread (a park
+// lists what it leaves on a device). The set is never destroyed (buffers can be freed during static destruction).
+static std::mutex & ggml_backend_live_mutex() {
+    static std::mutex * m = new std::mutex();
+    return *m;
+}
+static std::unordered_set<ggml_backend_buffer_t> & ggml_backend_live_set() {
+    static auto * s = new std::unordered_set<ggml_backend_buffer_t>();
+    return *s;
+}
+static thread_local const char * ggml_backend_owner_tls = nullptr;
+
 ggml_backend_buffer_t ggml_backend_buffer_init(
                ggml_backend_buffer_type_t buft,
         struct ggml_backend_buffer_i      iface,
@@ -249,10 +263,51 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
         /* .buft      = */ buft,
         /* .context   = */ context,
         /* .size      = */ size,
-        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY
+        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY,
+        /* .label     = */ {},
+        /* .owner     = */ {},
     };
+    if (ggml_backend_owner_tls) {
+        snprintf(buffer->owner, sizeof(buffer->owner), "%s", ggml_backend_owner_tls);
+    }
+    {
+        std::lock_guard<std::mutex> lock(ggml_backend_live_mutex());
+        ggml_backend_live_set().insert(buffer);
+    }
 
     return buffer;
+}
+
+void ggml_backend_buffer_set_label(ggml_backend_buffer_t buffer, const char * label) {
+    if (buffer) {
+        snprintf(buffer->label, sizeof(buffer->label), "%s", label ? label : "");
+    }
+}
+
+const char * ggml_backend_buffer_get_label(ggml_backend_buffer_t buffer) {
+    return buffer ? buffer->label : "";
+}
+
+const char * ggml_backend_buffer_get_owner(ggml_backend_buffer_t buffer) {
+    return buffer ? buffer->owner : "";
+}
+
+const char * ggml_backend_buffer_owner_scope(const char * owner) {
+    const char * prev = ggml_backend_owner_tls;
+    ggml_backend_owner_tls = owner;
+    return prev;
+}
+
+void ggml_backend_buffer_visit_live(ggml_backend_buffer_visit_t visit, void * user_data) {
+    if (!visit) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_backend_live_mutex());
+    for (ggml_backend_buffer_t b : ggml_backend_live_set()) {
+        if (!ggml_backend_buffer_is_multi_buffer(b)) {
+            visit(b, user_data);
+        }
+    }
 }
 
 const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
@@ -264,6 +319,10 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(ggml_backend_live_mutex());
+        ggml_backend_live_set().erase(buffer);
+    }
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);
     }
@@ -2643,7 +2702,10 @@ ggml_backend_t ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i)
 ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
-    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    if (backend_index < 0) {
+        return NULL; // dual-buffer fork: not one of its backends (a parked scheduler has the host backends only)
+    }
+    GGML_ASSERT(backend_index < sched->n_backends);
 
     return sched->bufts[backend_index];
 }
@@ -2651,7 +2713,10 @@ ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched
 size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
-    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    if (backend_index < 0) {
+        return 0; // dual-buffer fork: not one of its backends (a parked scheduler has the host backends only)
+    }
+    GGML_ASSERT(backend_index < sched->n_backends);
 
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
 }

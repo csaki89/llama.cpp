@@ -1024,6 +1024,15 @@ struct llama_model {
     size_t park_demote() const;
     size_t park_drop_demoted() const; // frees the repacked copies, returns their bytes
     size_t park_demoted_bytes() const;
+
+    // dual-buffer fork (docs/DECISIONS.md 64): the contexts made on this model (a target and its MTP draft context, ...). A park
+    // of one parks the others' own device parts too, and a weight move (park, unpark, flex move, demote) tells every context
+    // that its graphs were built for the old placement (placement_epoch)
+    void ctx_register(llama_context * ctx) const;
+    void ctx_unregister(llama_context * ctx) const;
+    std::vector<llama_context *> ctx_list() const;
+    uint64_t placement_epoch() const;
+    void     placement_changed() const;
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 

@@ -435,105 +435,21 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
     return ctxs_bufs.memory_breakdown();
 }
 
-// dual-buffer fork, llama_park: the tensors of a buffer's context with their offsets in it
-static std::vector<std::pair<ggml_tensor *, size_t>> rs_park_tensors(ggml_context * ctx, ggml_backend_buffer_t buf) {
-    std::vector<std::pair<ggml_tensor *, size_t>> res;
-    const char * base = (const char *) ggml_backend_buffer_get_base(buf);
-    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-        if (t->data != nullptr && t->buffer == buf && t->view_src == nullptr) {
-            res.emplace_back(t, (size_t) ((const char *) t->data - base));
-        }
-    }
-    return res;
-}
-
-bool llama_memory_recurrent::park_rs(bool to_park, size_t * bytes) {
+// dual-buffer fork, llama_park (docs/DECISIONS.md 63, 64): the state's buffers go whole through the general buffer park
+bool llama_memory_recurrent::park_rs(bool to_park, size_t * bytes, llama_memory_bufs::park_stats * st) {
+    llama_memory_bufs::park_stats s;
+    const bool ok = ctxs_bufs.park(to_park, &s);
     if (bytes) {
-        *bytes = 0;
+        *bytes = ok ? s.bytes : 0;
     }
-    const bool parked = !park_bufts.empty();
-    if (to_park == parked || ctxs_bufs.no_alloc) {
-        return true;
+    if (st) {
+        *st = s;
     }
-    const size_t n = ctxs_bufs.bufs.size();
-    // every new buffer first (all or nothing), then the copies, then the switch
-    std::vector<ggml_backend_buffer_ptr> fresh(n);
-    for (size_t i = 0; i < n; ++i) {
-        ggml_backend_buffer_t buf = ctxs_bufs.bufs[i].second.get();
-        if (to_park) {
-            if (ggml_backend_buffer_is_host(buf)) {
-                continue;
-            }
-            // fresh host pages from the OS (zero, pageable), as the parked K/V
-            fresh[i].reset(ggml_backend_cpu_buffer_reserve(ggml_backend_buffer_get_size(buf)));
-        } else {
-            if (park_bufts[i] == nullptr) {
-                continue;
-            }
-            fresh[i].reset(ggml_backend_buft_alloc_buffer(park_bufts[i], park_sizes[i]));
-            if (fresh[i]) {
-                ggml_backend_buffer_clear(fresh[i].get(), 0); // the padding between the tensors, as at the load
-            }
-        }
-        if (!fresh[i]) {
-            LLAMA_LOG_WARN("%s: no %s memory for the %.2f MiB of the recurrent state\n", __func__, to_park ? "host" : "device",
-                (to_park ? ggml_backend_buffer_get_size(buf) : park_sizes[i]) / 1048576.0);
-            return false;
-        }
-    }
-    std::vector<ggml_backend_buffer_type_t> bufts(to_park ? n : 0, nullptr);
-    std::vector<size_t>                     sizes(to_park ? n : 0, 0);
-    size_t moved = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (!fresh[i]) {
-            continue;
-        }
-        auto & [ctx, buf] = ctxs_bufs.bufs[i];
-        char * base = (char *) ggml_backend_buffer_get_base(fresh[i].get());
-        const char * old_base = (const char *) ggml_backend_buffer_get_base(buf.get());
-        for (auto & [t, off] : rs_park_tensors(ctx.get(), buf.get())) {
-            const size_t nb = ggml_nbytes(t);
-            if (to_park) {
-                ggml_backend_tensor_get(t, base + off, 0, nb);
-                t->buffer = fresh[i].get();
-                t->data   = base + off;
-            } else {
-                t->buffer = nullptr;
-                t->data   = nullptr;
-                ggml_backend_tensor_alloc(fresh[i].get(), t, base + off);
-                ggml_backend_tensor_set(t, old_base + off, 0, nb);
-            }
-            moved += nb;
-        }
-        if (to_park) {
-            bufts[i] = ggml_backend_buffer_get_type(buf.get());
-            sizes[i] = ggml_backend_buffer_get_size(buf.get());
-        }
-        ggml_backend_buffer_set_usage(fresh[i].get(), ggml_backend_buffer_get_usage(buf.get()));
-        buf = std::move(fresh[i]); // the old buffer is freed (after the synchronous copies)
-    }
-    park_bufts = std::move(bufts);
-    park_sizes = std::move(sizes);
-    if (bytes) {
-        *bytes = moved;
-    }
-    return true;
+    return ok;
 }
 
 size_t llama_memory_recurrent::park_device_bytes() const {
-    size_t res = 0;
-    if (!park_bufts.empty()) {
-        for (size_t i = 0; i < park_bufts.size(); ++i) {
-            res += park_bufts[i] ? park_sizes[i] : 0;
-        }
-        return res;
-    }
-    for (const auto & [_, buf] : ctxs_bufs) {
-        if (!ggml_backend_buffer_is_host(buf.get())) {
-            res += ggml_backend_buffer_get_size(buf.get());
-        }
-    }
-    return res;
+    return ctxs_bufs.park_device_bytes();
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

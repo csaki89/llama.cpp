@@ -247,7 +247,7 @@ int main(int argc, char ** argv) {
             CHECK(d_round <= 1e-4 * std::max(1.0, m), "the state did not come back with the unpark: %g", d_round);
             CHECK(d_parked <= 2e-2 * std::max(1.0, m), "parked (CPU) logits differ: %g", d_parked);
             CHECK(d_again <= 1e-4 * std::max(1.0, m), "after the park the device run differs: %g", d_again);
-            CHECK(log1.find("and recurrent state") != std::string::npos, "the park line has no recurrent state:\n%s", log1.c_str());
+            CHECK(log1.find(", recurrent state") != std::string::npos, "the park line has no recurrent state:\n%s", log1.c_str());
             CHECK(log1.find("stays on the device") == std::string::npos && log1.find("stays where it is") == std::string::npos,
                 "the recurrent state stayed on the device:\n%s", log1.c_str());
             // the zones lines: unparked the recurrent state is on the device (a few MiB), parked none of it

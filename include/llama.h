@@ -852,8 +852,13 @@ extern "C" {
     // switch to their pinned host copies (llama_model_params.park) and the K/V moves to the host, so the model still runs on the CPU.
     // Unpark (park = false): the weights and the K/V go back to the device (DMA from the pinned copies), the zones are measured again.
     // Returns false if the model has no park copies or a step failed (an unpark that failed leaves the model parked).
+    // Every device buffer of the context goes, whatever it is for (K/V, recurrent state, any other memory buffer, compute
+    // buffers), and the other contexts made on the same model (e.g. an MTP draft context) park and unpark with it; all or
+    // nothing. After the park every buffer of the process still on the device is logged as a WARN (owner, role, size).
     LLAMA_API bool llama_park(struct llama_context * ctx, bool park);
     LLAMA_API bool llama_is_parked(const struct llama_context * ctx);
+    // the context's model has park copies (llama_model_params.park), so llama_park can free its device
+    LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")
     // or PCI bus id ("0000:03:00.0"): parked first if it is not, the K/V goes over through the host, the host copies move to the
     // new device's host buffer, the old device's backend is freed, and the GPU weights load from the model file onto the new

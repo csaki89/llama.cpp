@@ -384,6 +384,12 @@ static struct llama_model * llama_model_load_from_file_impl(
         std::vector<std::string> & splits,
         FILE * file,
         struct llama_model_params params) {
+    // dual-buffer fork (docs/DECISIONS.md 64): the buffers of the load belong to the model
+    const char * owner_prev = ggml_backend_buffer_owner_scope("model");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
     {
         int n_sources_defined = 0;
         if (metadata != nullptr) {

@@ -1295,6 +1295,12 @@ private:
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): its buffers belong to the projector (the list of what a park leaves)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("projector");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
     } catch (const std::exception & e) {
@@ -1308,6 +1314,12 @@ void mtmd_free(mtmd_context * ctx) {
 }
 
 int32_t mtmd_park(mtmd_context * ctx, bool park, size_t * bytes_moved) {
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): its buffers belong to the projector (the list of what a park leaves)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("projector");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
     if (bytes_moved) {
         *bytes_moved = 0;
     }
@@ -2349,6 +2361,12 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
 }
 
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): its buffers belong to the projector (the list of what a park leaves)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("projector");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
     // this is the non-batching version
     try {
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->out_embd);
@@ -2359,6 +2377,12 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 }
 
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): its buffers belong to the projector (the list of what a park leaves)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("projector");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
     try {
         return mtmd_encode_impl(ctx, image_tokens, ctx->out_embd);
     } catch (const std::exception & e) {

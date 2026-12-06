@@ -485,6 +485,29 @@ private:
     int  park_rebuild_left = 0;
     std::map<std::string, double> park_rebuild_ref;
 
+    // DECISIONS 64: the park handles every device buffer of the runner, whatever it is for
+    struct park_mem_stats {
+        size_t kv_bytes = 0;
+        size_t rs_bytes = 0; // the recurrent state
+        size_t other_bytes = 0; // other memory buffers (the general buffer park)
+        double kv_ms = 0, rs_ms = 0, rs_host_ms = 0, rs_copy_ms = 0, other_ms = 0;
+        bool   has_rs = false;
+        std::string kernel; // the kernel's memory counters around the copies into host memory (park)
+    };
+    // this context's memory (every part: the K/V, the recurrent state, any other memory buffer) to the host or back; all or
+    // nothing: false leaves it as it was (err: why)
+    bool park_memory(bool to_park, const std::function<bool(uint32_t il)> & stay_host, park_mem_stats & st, std::string & err);
+public:
+    // the park of a context made on the same model as the one parked (an MTP draft context, ...): its own parts only (the
+    // weights are the model's, the parked context moves them): memory, compute buffers, runtime state; all or nothing
+    bool park_own(bool to_park, std::string & err);
+    const char * owner_name() const; // the owner of this context's buffers in the list of what a park leaves ("context", "MTP context")
+private:
+    // after a park: every live buffer still on the device (not the runtime: streams, kernel code, scratch), a WARN each with its
+    // owner, role and size; returns their count
+    int  park_leftover_check(const char * when);
+    uint64_t graph_model_epoch = 0; // the model's placement epoch the current graph was built at
+
 public:
     // dynamic KV: room for n_tokens new tokens after the cells in use, in one step (llama_memory_reserve)
     bool     zones_reserve(uint32_t n_tokens);

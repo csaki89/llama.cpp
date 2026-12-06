@@ -289,6 +289,7 @@ llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-park-state.cpp  LABEL behavior)
 llama_build_and_test(test-park-hybrid.cpp LABEL behavior)
+llama_build_and_test(test-park-all.cpp    LABEL behavior)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")

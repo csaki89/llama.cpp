@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct llama_ubatch;
@@ -56,6 +57,35 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+
+    // dual-buffer fork, llama_park (docs/DECISIONS.md 63, 64): park = every device buffer goes whole to fresh host memory (the
+    // tensors keep their offsets in it), the device buffers are freed; unpark = back into new buffers of the same types. It works
+    // on any memory whose tensors live in these buffers, whatever they are for. All or nothing: false leaves everything as it was
+    struct park_stats {
+        size_t bytes   = 0; // copied
+        size_t n_bufs  = 0; // buffers moved
+        double host_ms = 0; // the fresh host memory (park) or the new device buffers (unpark)
+        double copy_ms = 0; // the copies
+    };
+    bool   park(bool to_park, park_stats * st = nullptr);
+    bool   is_parked() const { return !park_bufts.empty(); }
+    // the device bytes: now, or parked what the unpark puts back
+    size_t park_device_bytes() const;
+
+    std::vector<ggml_backend_buffer_type_t> park_bufts; // parked: per entry of bufs the device type it came from (nullptr: not moved)
+    std::vector<size_t>                     park_sizes;
+};
+
+// dual-buffer fork: the kernel's memory counters (Linux /proc/vmstat, system-wide) around a copy into host memory: what the host
+// memory cost apart from the copy itself (huge page faults and their fallbacks, direct compaction and reclaim, page migration,
+// swap); docs/DECISIONS.md 60, 64
+struct llama_vmstat {
+    enum { THP_FAULT, THP_FALLBACK, COMPACT_STALL, COMPACT_OK, MIGRATED, ALLOCSTALL, SCAN_DIRECT, PSWPIN, PSWPOUT, MAJFAULT, COUNT };
+    int64_t v[COUNT] = {};
+    bool ok = false;
+    void read();
+    // the difference since `a` as one log clause
+    std::string since(const llama_vmstat & a) const;
 };
 
 enum llama_memory_status {

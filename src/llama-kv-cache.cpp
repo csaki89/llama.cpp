@@ -3407,57 +3407,8 @@ struct kv_copy_stats {
     }
 };
 
-// the kernel's memory counters (Linux /proc/vmstat, system-wide) around a relayout: what the host memory cost apart from the
-// copy itself (huge page faults and their fallbacks, direct compaction and reclaim, page migration, swap); docs/DECISIONS.md 60
-struct kv_vmstat {
-    enum { THP_FAULT, THP_FALLBACK, COMPACT_STALL, COMPACT_OK, MIGRATED, ALLOCSTALL, SCAN_DIRECT, PSWPIN, PSWPOUT, MAJFAULT, COUNT };
-    int64_t v[COUNT] = {};
-    bool ok = false;
-    void read() {
-#if defined(__linux__)
-        FILE * f = fopen("/proc/vmstat", "r");
-        if (!f) {
-            return;
-        }
-        char name[128];
-        long long x = 0;
-        while (fscanf(f, "%127s %lld", name, &x) == 2) {
-            const std::string s = name;
-            int i = -1;
-            if      (s == "thp_fault_alloc")    i = THP_FAULT;
-            else if (s == "thp_fault_fallback") i = THP_FALLBACK;
-            else if (s == "compact_stall")      i = COMPACT_STALL;
-            else if (s == "compact_success")    i = COMPACT_OK;
-            else if (s == "pgmigrate_success")  i = MIGRATED;
-            else if (s.rfind("allocstall", 0) == 0) i = ALLOCSTALL;
-            else if (s == "pgscan_direct")      i = SCAN_DIRECT;
-            else if (s == "pswpin")             i = PSWPIN;
-            else if (s == "pswpout")            i = PSWPOUT;
-            else if (s == "pgmajfault")         i = MAJFAULT;
-            if (i >= 0) {
-                v[i] += x;
-            }
-        }
-        fclose(f);
-        ok = true;
-#endif
-    }
-    // the difference since `a` as one log clause
-    std::string since(const kv_vmstat & a) const {
-        if (!ok || !a.ok) {
-            return "no kernel memory counters";
-        }
-        int64_t d[COUNT];
-        for (int i = 0; i < COUNT; ++i) {
-            d[i] = v[i] - a.v[i];
-        }
-        return format("kernel, system-wide: huge page faults %lld (fallback to small pages %lld), direct compaction %lld (%lld succeeded), "
-            "pages migrated %lld, direct reclaim %lld stalls (%lld pages scanned), swap in %lld out %lld, major faults %lld",
-            (long long) d[THP_FAULT], (long long) d[THP_FALLBACK], (long long) d[COMPACT_STALL], (long long) d[COMPACT_OK],
-            (long long) d[MIGRATED], (long long) d[ALLOCSTALL], (long long) d[SCAN_DIRECT], (long long) d[PSWPIN], (long long) d[PSWPOUT],
-            (long long) d[MAJFAULT]);
-    }
-};
+// the kernel's memory counters around a relayout (llama_vmstat, llama-memory.h); docs/DECISIONS.md 60
+using kv_vmstat = llama_vmstat;
 
 // the pages of fresh host areas a copy is about to write, faulted in by a few threads ahead of it: the kernel zeroes a page on
 // its first write, and one thread copying and faulting page by page was most of a park (docs/DECISIONS.md 59). Blocks of 32 MiB
@@ -4513,6 +4464,14 @@ bool llama_kv_cache::relayout(uint32_t n, bool force) {
             b ? ggml_backend_buffer_name(b) : "-", b && ggml_backend_buffer_is_host(b) ? "host memory" : "device memory",
             is_flex(ikv) ? ", a flex layer" : "", copy_why[ikv].empty() ? "no growable buffer was made for it" : copy_why[ikv].c_str());
     }
+    // the new buffers' role, for the list of what a park leaves on a device (docs/DECISIONS.md 64)
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * t : { layer.k, layer.v }) {
+            if (t && t->buffer && ggml_backend_buffer_get_label(t->buffer)[0] == '\0') {
+                ggml_backend_buffer_set_label(t->buffer, "K/V");
+            }
+        }
+    }
     if (only_targets) {
         return true;
     }
@@ -4757,6 +4716,19 @@ bool llama_kv_cache::park_kv(bool to_host, const std::function<bool(uint32_t il)
     if (layers.empty()) {
         return true;
     }
+    // the cache's other device buffers (the rotation matrices) go whole through the general buffer park, first: a failure there
+    // leaves the K/V untouched (docs/DECISIONS.md 64)
+    if (!attn_rot_bufs.park(to_host)) {
+        return false;
+    }
+    const bool ok_kv = park_kv_cells(to_host, stay_host);
+    if (!ok_kv) {
+        attn_rot_bufs.park(!to_host);
+    }
+    return ok_kv;
+}
+
+bool llama_kv_cache::park_kv_cells(bool to_host, const std::function<bool(uint32_t il)> & stay_host) {
     relayout_target.assign(layers.size(), nullptr);
     if (to_host) {
         park_bufts.assign(layers.size(), nullptr);

@@ -84,6 +84,9 @@ extern "C" {
         void * context;
         size_t size;
         enum ggml_backend_buffer_usage usage;
+        // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): its role and its maker (ggml_backend_buffer_set_label, owner scope)
+        char label[48];
+        char owner[32];
     };
 
     GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(

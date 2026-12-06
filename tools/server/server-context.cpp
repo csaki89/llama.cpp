@@ -3287,8 +3287,27 @@ private:
                                                    : "the unpark failed, the model stays parked: the projector did not fit back on the device";
                             SRV_ERR("park: %s\n", res->message.c_str());
                         } else {
-                            res->success = llama_park(ctx_tgt, to_park);
-                            if (!res->success && !to_park) {
+                            // a draft model of its own (not an MTP head on the target's model, which parks with the target's
+                            // context): it parks with the target when it has park copies, all or nothing (llama.cpp
+                            // docs/DECISIONS.md 64); without them it stays, and the target's park lists its buffers as left
+                            llama_context * ctx_dft_own = ctx_dft && llama_get_model(ctx_dft) != model_tgt && llama_park_available(ctx_dft) ? ctx_dft : nullptr;
+                            bool dft_ok = true;
+                            if (ctx_dft_own && to_park) {
+                                dft_ok = llama_park(ctx_dft_own, true);
+                                if (!dft_ok) {
+                                    res->message = "the park failed: the draft model did not go to host memory, the model stays on the device";
+                                }
+                            }
+                            res->success = dft_ok && llama_park(ctx_tgt, to_park);
+                            if (dft_ok && !res->success && ctx_dft_own && to_park) {
+                                llama_park(ctx_dft_own, false); // the target stays on the device: the draft model goes back
+                            }
+                            if (res->success && ctx_dft_own && !to_park && !llama_park(ctx_dft_own, false)) {
+                                llama_park(ctx_tgt, true); // all or nothing: the target goes back to the host
+                                res->success = false;
+                                res->message = std::string("the unpark failed, the model stays parked: the draft model did not fit: ") + llama_move_device_error(ctx_dft_own);
+                            }
+                            if (!res->success && !to_park && res->message.empty()) {
                                 res->message = std::string("the unpark failed, the model stays parked: ") + llama_move_device_error(ctx_tgt);
                             }
                             if (mm_mode == 1) {

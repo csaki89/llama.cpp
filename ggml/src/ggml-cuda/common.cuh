@@ -1303,8 +1303,8 @@ enum ggml_cuda_rebuild_kind {
 };
 void ggml_cuda_rebuild_add(int device, int kind, int64_t value);
 
-// the most graph instances a backend keeps (GGML_CUDA_GRAPH_MAX_INSTANCES, default 256, 0: no limit); above it the graphs
-// idle for at least a second go, least recently used first
+// the most graph instances a backend keeps (GGML_CUDA_GRAPH_MAX_INSTANCES, default 0: no limit, DECISIONS 64); above it the
+// graphs idle for at least a second go, least recently used first, after the device is waited for
 int ggml_cuda_graph_max_instances();
 template <typename F>
 static void ggml_cuda_hold_measured(int device, int kind, int count, F && f) {
@@ -1577,11 +1577,10 @@ struct ggml_backend_cuda_context {
             return;
         }
         std::sort(idle.begin(), idle.end());
-        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
-            if (streams[device][s] != nullptr) {
-                CUDA_CHECK(cudaStreamSynchronize(streams[device][s]));
-            }
-        }
+        // DECISIONS 64: the whole device is waited for, not only this context's streams (the runtime may run a graph's
+        // branches on its own streams), and the evictions are counted in the log
+        CUDA_CHECK(cudaDeviceSynchronize());
+        GGML_LOG_INFO("%s: %d graphs (%zu instances) above the limit of %d, the idle ones go\n", __func__, (int) cuda_graphs.size(), total, cap);
         const size_t target = (size_t) cap * 3 / 4; // some room, not one eviction per new graph
         for (const auto & [t, key] : idle) {
             if (total <= target) {

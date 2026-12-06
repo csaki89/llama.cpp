@@ -69,6 +69,18 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_reset         (ggml_backend_buffer_t buffer);
 
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 64): what a buffer is for, and the live buffers of the process, so that a
+    // park can name everything it leaves on a device. The label is the buffer's role ("K/V", "recurrent state", ...; empty: the
+    // usage names it); the owner is what made it (the thread's owner scope at the allocation: "model", "MTP context", ...).
+    GGML_API void                           ggml_backend_buffer_set_label     (ggml_backend_buffer_t buffer, const char * label);
+    GGML_API const char *                   ggml_backend_buffer_get_label     (ggml_backend_buffer_t buffer);
+    GGML_API const char *                   ggml_backend_buffer_get_owner     (ggml_backend_buffer_t buffer);
+    // the owner of the buffers this thread makes from now on (NULL: none); returns the previous one
+    GGML_API const char *                   ggml_backend_buffer_owner_scope   (const char * owner);
+    // every live buffer of the process (not the multi buffers, their parts are listed); the callback must not make or free buffers
+    typedef void (*ggml_backend_buffer_visit_t)(ggml_backend_buffer_t buffer, void * user_data);
+    GGML_API void                           ggml_backend_buffer_visit_live    (ggml_backend_buffer_visit_t visit, void * user_data);
+
     // tensor copy between different backends
     GGML_API void ggml_backend_tensor_copy  (const struct ggml_tensor * src, struct ggml_tensor * dst);
     GGML_API void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);

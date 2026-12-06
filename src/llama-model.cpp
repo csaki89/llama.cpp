@@ -26,6 +26,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -1517,6 +1518,11 @@ struct llama_model::impl {
 
     uint64_t n_elements = 0;
 
+    // dual-buffer fork (docs/DECISIONS.md 64): the contexts made on the model, and a counter of its weight moves
+    std::mutex                   ctx_mtx;
+    std::vector<llama_context *> ctxs;
+    std::atomic<uint64_t>        placement_epoch { 1 };
+
     size_t n_bytes = 0;
 
     std::string desc_str;
@@ -2789,6 +2795,13 @@ bool llama_model::park_available() const {
 }
 
 bool llama_model::park_move(bool to_gpu, size_t * bytes, bool from_file, bool flex_back, bool keep_prev) const {
+    // the weights' new buffers belong to the model, whichever context moves them (docs/DECISIONS.md 64)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("model");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
+    placement_changed(); // every context builds its next graph again (docs/DECISIONS.md 64)
     // park: every group (flex layers and park copies) off the device, the placement before it is kept; unpark: back to it
     // (the park copies are host buffers: the upload is a DMA from pinned memory)
     size_t moved = 0;
@@ -2871,7 +2884,31 @@ size_t llama_model::park_demoted_bytes() const {
     return res;
 }
 
+void llama_model::ctx_register(llama_context * ctx) const {
+    std::lock_guard<std::mutex> lock(pimpl->ctx_mtx);
+    pimpl->ctxs.push_back(ctx);
+}
+
+void llama_model::ctx_unregister(llama_context * ctx) const {
+    std::lock_guard<std::mutex> lock(pimpl->ctx_mtx);
+    pimpl->ctxs.erase(std::remove(pimpl->ctxs.begin(), pimpl->ctxs.end(), ctx), pimpl->ctxs.end());
+}
+
+std::vector<llama_context *> llama_model::ctx_list() const {
+    std::lock_guard<std::mutex> lock(pimpl->ctx_mtx);
+    return pimpl->ctxs;
+}
+
+uint64_t llama_model::placement_epoch() const {
+    return pimpl->placement_epoch.load();
+}
+
+void llama_model::placement_changed() const {
+    pimpl->placement_epoch++;
+}
+
 size_t llama_model::park_demote() const {
+    placement_changed(); // every context builds its next graph again (docs/DECISIONS.md 64)
     // what the demote needs: the repackable weights of the parked groups not demoted yet
     size_t need = 0;
     for (const auto & [il, fl] : pimpl->flex) {
@@ -2954,6 +2991,7 @@ size_t llama_model::park_demote() const {
 }
 
 size_t llama_model::park_drop_demoted() const {
+    placement_changed(); // every context builds its next graph again (docs/DECISIONS.md 64)
     size_t freed = 0;
     for (auto & [il, fl] : pimpl->flex) {
         if (!fl.demoted) {
@@ -2985,6 +3023,7 @@ bool llama_model::park_was_on_gpu(int il) const {
 }
 
 bool llama_model::move_device(ggml_backend_dev_t from, ggml_backend_dev_t to) {
+    placement_changed(); // every context builds its next graph again (docs/DECISIONS.md 64)
     if (!from || !to || from == to) {
         return from == to;
     }
@@ -3138,6 +3177,13 @@ bool llama_model::flex_move(int il, bool to_gpu, bool from_file, int part) const
 }
 
 bool llama_model::flex_move_part(int il, bool exps, bool to_gpu, bool from_file) const {
+    // the weights' new buffers belong to the model, whichever context moves them (docs/DECISIONS.md 64)
+    const char * owner_prev = ggml_backend_buffer_owner_scope("model");
+    struct owner_restore {
+        const char * prev;
+        ~owner_restore() { ggml_backend_buffer_owner_scope(prev); }
+    } owner_restore_ { owner_prev };
+    placement_changed(); // every context builds its next graph again (docs/DECISIONS.md 64)
     auto & fl = pimpl->flex.at(il);
     bool & on_gpu = exps ? fl.exps_on_gpu : fl.on_gpu;
     if (on_gpu == to_gpu) {

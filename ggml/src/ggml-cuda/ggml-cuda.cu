@@ -609,10 +609,13 @@ void ggml_cuda_rebuild_add(int device, int kind, int64_t value) {
     ggml_cuda_rebuild[phys][kind] += value;
 }
 
+// DECISIONS 64: off by default (0). The limit evicted graphs in the middle of a long prompt (the ubatch with the output uses
+// the other graph result of the context, so all its splits are new graphs) and the hybrid model's process faulted on the GPU
+// right there; the instances held no measurable VRAM (hold ledger: 0 MiB at 78 and at 635 instances), and a park releases them
 int ggml_cuda_graph_max_instances() {
     static const int cap = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_MAX_INSTANCES");
-        return env != nullptr ? std::max(0, atoi(env)) : 256;
+        return env != nullptr ? std::max(0, atoi(env)) : 0;
     }();
     return cap;
 }
