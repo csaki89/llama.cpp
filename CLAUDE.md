@@ -5,7 +5,7 @@ IMPORTANT: Ensure you’ve thoroughly reviewed the [AGENTS.md](AGENTS.md) file b
 ## Szabályok
 - Soha ne nyiss pull requestet és ne tölts fel semmit a ggml-org/llama.cpp repóba. Az upstream remote csak frissítések lehúzására való (a push URL `DISABLED`).
 - A gh alapértelmezett repója a saját fork (csaki89/llama.cpp).
-- A munka a `dual-buffer` branchben folyik, a master tiszta marad.
+- A munka a `dual-buffer` branchben folyik, a master tiszta marad. A `multimodel` ág a `dual-buffer`-be olvadt (DECISIONS 66): ott nem folyik fejlesztés, és törlés nélkül marad, amíg a felhasználó nem szól.
 
 ## Viszony az AGENTS.md-hez
 Ez egy privát fork, nem a ggml-org/llama.cpp-be szánt hozzájárulás. Az AGENTS.md szerint a privát forkok mentesek ("Private forks are exempt"), ezért ebben a repóban:
