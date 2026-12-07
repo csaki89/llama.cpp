@@ -673,6 +673,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         });
     }
 
+    const int64_t t_load_model_us = ggml_time_us();
     if (!ctx_server.load_model(params)) {
         clean_up();
         ctx_http.join();
@@ -684,6 +685,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
+    // load timing (only logging, DECISIONS 67): the whole model load of the server (the common load, the projector, the slots
+    // and caches); the caller's "started in" time minus this one is the process start (backends, HTTP) before it
+    SRV_INF("load timing: load_model %.2f s\n", (ggml_time_us() - t_load_model_us) / 1e6);
     // the driver host memory the memory cgroup does not see (Vulkan host buffers): the caller adds it to its RAM accounting
     SRV_INF("host memory: %.0f MiB in backend host buffers, %.0f MiB not charged to the cgroup\n", llama_backend_host_allocated() / 1048576.0, llama_backend_host_uncharged() / 1048576.0);
 

@@ -1013,6 +1013,11 @@ struct common_init_result {
 
     std::vector<llama_adapter_lora_ptr> & lora();
 
+    // load timing (only logging): the fit runs, the model load and the context creation, in microseconds
+    int64_t load_t_fit_us()   const;
+    int64_t load_t_model_us() const;
+    int64_t load_t_ctx_us()   const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

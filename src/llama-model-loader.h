@@ -203,6 +203,19 @@ struct llama_model_loader {
     std::vector<std::regex> flex_ovr; // partial flex layers: GPU tensors matching these (zone 1 puts them on the CPU, e.g. MoE experts)
     std::vector<flex_pair> flex_pairs;
 
+    // load timing per buffer (type) name, filled by load_all_data and logged by load_tensors (only logging, DECISIONS 67):
+    // bytes loaded, time in the file reads, in setting the data (a host copy, the repack, an upload issued), waiting for the
+    // async uploads, and the whole
+    struct load_timing {
+        size_t  bytes      = 0;
+        size_t  n_tensors  = 0;
+        int64_t t_read_us  = 0;
+        int64_t t_set_us   = 0;
+        int64_t t_wait_us  = 0;
+        int64_t t_total_us = 0;
+    };
+    std::map<std::string, load_timing> load_timings;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;

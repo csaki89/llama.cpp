@@ -1151,6 +1151,11 @@ struct common_init_result::impl {
 
     std::vector<common_sampler_ptr> samplers;
     std::vector<llama_sampler_seq_config> samplers_seq_config;
+
+    // load timing (only logging): the fit runs, the model load, the context
+    int64_t t_fit_us   = 0;
+    int64_t t_model_us = 0;
+    int64_t t_ctx_us   = 0;
 };
 
 static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NAMES = {
@@ -1367,9 +1372,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    int64_t t0 = ggml_time_us();
     common_fit_apply(params, mparams, cparams);
+    pimpl->t_fit_us = ggml_time_us() - t0;
 
+    t0 = ggml_time_us();
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    pimpl->t_model_us = ggml_time_us() - t0;
     if (model == NULL) {
         return;
     }
@@ -1472,7 +1481,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    t0 = ggml_time_us();
     llama_context * lctx = llama_init_from_model(model, cparams);
+    pimpl->t_ctx_us = ggml_time_us() - t0;
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
@@ -1492,6 +1503,10 @@ llama_model * common_init_result::model() {
 llama_context * common_init_result::context() {
     return pimpl->context.get();
 }
+
+int64_t common_init_result::load_t_fit_us()   const { return pimpl->t_fit_us; }
+int64_t common_init_result::load_t_model_us() const { return pimpl->t_model_us; }
+int64_t common_init_result::load_t_ctx_us()   const { return pimpl->t_ctx_us; }
 
 common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
     if (seq_id < 0 || seq_id >= (int) pimpl->samplers.size()) {
@@ -1593,6 +1608,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         common_set_adapter_lora(lctx, params.lora_adapters);
     }
 
+    const int64_t t_warmup_start_us = ggml_time_us();
     if (params.warmup) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
 
@@ -1635,6 +1651,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();
     }
+    // load timing (only logging, DECISIONS 67): the model part is broken down by the "load_tensors: load timing" lines
+    COM_INF("%s: load timing: fit %.2f s, model %.2f s, context %.2f s, warmup %.2f s\n", __func__,
+        res->load_t_fit_us() / 1e6, res->load_t_model_us() / 1e6, res->load_t_ctx_us() / 1e6, (ggml_time_us() - t_warmup_start_us) / 1e6);
 
     return res;
 }

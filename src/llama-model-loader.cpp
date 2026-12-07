@@ -1684,6 +1684,11 @@ bool llama_model_loader::load_all_data(
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
+    // load timing (only logging): accumulated per buffer name, logged by load_tensors
+    const int64_t t_load_start_us = ggml_time_us();
+    load_timing & tm = load_timings[bufs.empty() || !bufs[0] ? std::string("?") : std::string(ggml_backend_buffer_name(bufs[0]))];
+    auto t_since = [](int64_t t0) { return ggml_time_us() - t0; };
+
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
@@ -1817,6 +1822,8 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+        tm.bytes += n_size;
+        tm.n_tensors++;
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
@@ -1854,14 +1861,18 @@ bool llama_model_loader::load_all_data(
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
+                const int64_t t0 = ggml_time_us();
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                tm.t_set_us += t_since(t0);
             }
         } else {
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
+                const int64_t t0 = ggml_time_us();
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
+                tm.t_read_us += t_since(t0);
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -1890,10 +1901,14 @@ bool llama_model_loader::load_all_data(
                         uintptr_t ptr_dest_aligned = (reinterpret_cast<uintptr_t>(host_ptrs[buffer_idx]) + alignment - 1) & ~(alignment - 1);
 
                         // Wait for previous upload to complete before reusing buffer
+                        int64_t t0 = ggml_time_us();
                         ggml_backend_event_synchronize(events[buffer_idx]);
+                        tm.t_wait_us += t_since(t0);
 
                         // Read aligned chunk from file
+                        t0 = ggml_time_us();
                         file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        tm.t_read_us += t_since(t0);
 
                         // Calculate actual data portion (excluding alignment padding)
                         uintptr_t ptr_data = ptr_dest_aligned;
@@ -1911,9 +1926,11 @@ bool llama_model_loader::load_all_data(
                         }
 
                         // Async upload actual data to GPU
+                        t0 = ggml_time_us();
                         ggml_backend_tensor_set_async(upload_backend, cur,
                                                       reinterpret_cast<void *>(ptr_data), data_read, data_to_copy);
                         ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        tm.t_set_us += t_since(t0);
 
                         data_read += data_to_copy;
                         bytes_read += read_size;
@@ -1936,11 +1953,15 @@ bool llama_model_loader::load_all_data(
                         read_buf.resize(buf_size);
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) read_buf.data(), align);
+                    int64_t t0 = ggml_time_us();
                     file->seek(aligned_offset, SEEK_SET);
                     file->read_raw_unsafe(read_dst, read_size);
+                    tm.t_read_us += t_since(t0);
 
                     const uint8_t * data = read_dst + pad;
+                    t0 = ggml_time_us();
                     ggml_backend_tensor_set(cur, data, 0, n_size);
+                    tm.t_set_us += t_since(t0);
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
@@ -1952,8 +1973,14 @@ bool llama_model_loader::load_all_data(
     }
 
     // free temporary resources used for async uploads
+    {
+        const int64_t t0 = ggml_time_us();
+        for (auto * event : events) {
+            ggml_backend_event_synchronize(event);
+        }
+        tm.t_wait_us += t_since(t0);
+    }
     for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
         ggml_backend_event_free(event);
     }
     for (auto * buf : host_buffers) {
@@ -1973,6 +2000,7 @@ bool llama_model_loader::load_all_data(
     if (validation_failed) {
         throw std::runtime_error("found tensors with invalid data");
     }
+    tm.t_total_us += t_since(t_load_start_us);
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {

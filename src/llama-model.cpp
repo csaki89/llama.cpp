@@ -1877,6 +1877,8 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
+    // load timing (only logging, DECISIONS 67): the placement and tensor creation, the buffer allocations, the data
+    const int64_t t_tensors_start_us = ggml_time_us();
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
@@ -2422,6 +2424,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     //     across disjoint ranges of a file (see get_mapping_ranges)
     pimpl->ctxs_bufs.reserve(ml.ctx_map.size() * ml.files.size());
 
+    const int64_t t_alloc_start_us = ggml_time_us();
+    std::map<std::string, std::pair<int64_t, size_t>> alloc_timings; // per buffer name: time, bytes (only logging)
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2479,7 +2483,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                const int64_t t0 = ggml_time_us();
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (buf) {
+                    // the buffer's own name: a pinned host buffer that fell back to pageable memory shows as CPU
+                    auto & at = alloc_timings[ggml_backend_buffer_name(buf)];
+                    at.first  += ggml_time_us() - t0;
+                    at.second += ggml_backend_buffer_get_size(buf);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -2558,10 +2569,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // load tensor data
+    const int64_t t_data_start_us = ggml_time_us();
     for (auto & [ctx, bufs] : ctx_bufs) {
         if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
         }
+    }
+    {
+        // load timing: where the time of the weights goes, per buffer (a weight has one instance per buffer it is in, and each
+        // instance is read from the file); "set" is the copy into a host buffer, the repack (CPU_REPACK) or issuing an upload
+        const int64_t t_end_us = ggml_time_us();
+        size_t bytes_all = 0;
+        int64_t t_read_all = 0;
+        for (const auto & [name, lt] : ml.load_timings) {
+            const auto it_a = alloc_timings.find(name);
+            const double t_alloc_ms = it_a != alloc_timings.end() ? it_a->second.first / 1000.0 : 0.0;
+            LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB in %4zu tensors: alloc %8.1f ms, file read %8.1f ms (%.2f GiB/s), set %8.1f ms, upload wait %8.1f ms, total %8.1f ms\n",
+                __func__, name.c_str(), lt.bytes / 1048576.0, lt.n_tensors, t_alloc_ms, lt.t_read_us / 1000.0,
+                lt.t_read_us > 0 ? (lt.bytes / 1073741824.0) / (lt.t_read_us / 1e6) : 0.0,
+                lt.t_set_us / 1000.0, lt.t_wait_us / 1000.0, lt.t_total_us / 1000.0);
+            bytes_all  += lt.bytes;
+            t_read_all += lt.t_read_us;
+        }
+        for (const auto & [name, at] : alloc_timings) {
+            if (ml.load_timings.count(name) == 0) {
+                LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB allocated in %.1f ms, nothing loaded into it\n", __func__, name.c_str(),
+                    at.second / 1048576.0, at.first / 1000.0);
+            }
+        }
+        LLAMA_LOG_INFO("%s: load timing: placement and tensors %.1f ms, buffer allocation %.1f ms, data %.1f ms (%.2f GiB from the file, read %.1f ms)\n",
+            __func__, (t_alloc_start_us - t_tensors_start_us) / 1000.0, (t_data_start_us - t_alloc_start_us) / 1000.0,
+            (t_end_us - t_data_start_us) / 1000.0, bytes_all / 1073741824.0, t_read_all / 1000.0);
     }
 
     if (use_mmap_buffer) {
@@ -2651,6 +2689,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
+    }
+
+    if (!ml.no_alloc) {
+        LLAMA_LOG_INFO("%s: load timing: load_tensors %.1f ms in all\n", __func__, (ggml_time_us() - t_tensors_start_us) / 1000.0);
     }
 
     return true;
