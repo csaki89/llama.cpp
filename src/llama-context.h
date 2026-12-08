@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stats.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -406,6 +407,8 @@ public:
     // llama_park: free every device allocation (weights to their pinned copies, K/V to the host, compute buffers), or load it back
     bool park(bool to_park);
     bool is_parked() const { return parked; }
+    // logs the MoE expert usage since the last report and starts again (LLAMA_MOE_STATS, docs/DECISIONS.md 68)
+    void moe_stats_report(const char * label);
     size_t park_drop_demoted();
     // llama_move_device: the model's GPU part to another GPU device of the process (parked first, back unparked there)
     bool move_device(ggml_backend_dev_t to);
@@ -447,6 +450,19 @@ private:
     int         park_profile_n    = 3;
     int         park_profile_left = 0;
     const char * park_profile_tag = "";
+
+    // the MoE expert usage counters (LLAMA_MOE_STATS=1, logging only, docs/DECISIONS.md 68): the eval callback reads the
+    // router's choice (ffn_moe_topk-<il>) of every layer; moe_stats_report logs them and starts again (the server: at the end
+    // of a request); off, nothing changes (no callback)
+    static bool moe_stats_cb(struct ggml_tensor * t, bool ask, void * user_data);
+    bool        moe_stats_on  = false;
+    bool        moe_stats_gen = false; // the ubatch being computed is generation (one token per sequence; a speculative
+                                       // check of several draft tokens counts as prompt processing)
+    llama_moe_counts moe_stats_cur[2]; // [0] prompt processing, [1] generation; since the last report
+    llama_moe_counts moe_stats_run[2]; // the reports before
+    ggml_backend_sched_eval_callback moe_stats_user_cb = nullptr;
+    void *                           moe_stats_user_ud = nullptr;
+    std::vector<int32_t>             moe_stats_buf;
 
     // the runtime state against the fresh load (docs/DECISIONS.md 55): the context, the backends (streams, pool, CUDA graphs),
     // the GPU (amdgpu power profile and clocks, KFD queues and evictions) and the CPU, as key/value pairs. An idle snapshot

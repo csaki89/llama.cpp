@@ -857,6 +857,10 @@ extern "C" {
     // nothing. After the park every buffer of the process still on the device is logged as a WARN (owner, role, size).
     LLAMA_API bool llama_park(struct llama_context * ctx, bool park);
     LLAMA_API bool llama_is_parked(const struct llama_context * ctx);
+    // MoE expert usage (LLAMA_MOE_STATS=1 at the context's creation, logging only): logs how many times the router of each
+    // layer selected each expert since the last report, apart for prompt processing and generation, with a summary (the share
+    // of the most used 10/20/30% of the experts), and starts counting again; does nothing without LLAMA_MOE_STATS
+    LLAMA_API void llama_moe_stats_report(struct llama_context * ctx, const char * label);
     // the context's model has park copies (llama_model_params.park), so llama_park can free its device
     LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")

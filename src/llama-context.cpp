@@ -373,6 +373,27 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
+    // the MoE expert usage counters (docs/DECISIONS.md 68): the main context of a MoE model only; the callback asks for the
+    // router's choice of every layer and hands everything else to the caller's callback
+    if (const char * env = getenv("LLAMA_MOE_STATS")) {
+        if (atoi(env) != 0 && hparams.n_expert > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            moe_stats_on      = true;
+            moe_stats_user_cb = cparams.cb_eval;
+            moe_stats_user_ud = cparams.cb_eval_user_data;
+            cparams.cb_eval           = moe_stats_cb;
+            cparams.cb_eval_user_data = this;
+            for (auto & c : moe_stats_cur) {
+                c.resize((int) hparams.n_layer(), (int) hparams.n_expert);
+            }
+            for (auto & c : moe_stats_run) {
+                c.resize((int) hparams.n_layer(), (int) hparams.n_expert);
+            }
+            LLAMA_LOG_INFO("%s: moe_stats: counting the router's expert choices (%u layers, %u experts, %u used per token); "
+                "the eval callback syncs after every MoE layer, the speed is not the usual one\n",
+                __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used_max());
+        }
+    }
+
     cparams.ctx_other = nullptr;
 
     // TODO: more generic
@@ -2607,6 +2628,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+
+    moe_stats_gen = ubatch.n_tokens <= std::max<uint32_t>(1, ubatch.n_seqs_unq); // one token per sequence
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
@@ -5725,6 +5748,72 @@ const char * llama_active_device(const llama_context * ctx) {
 
 bool llama_is_parked(const llama_context * ctx) {
     return ctx ? ctx->is_parked() : false;
+}
+
+// the MoE expert usage counters (docs/DECISIONS.md 68)
+bool llama_context::moe_stats_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * ctx = (llama_context *) user_data;
+    static const char   pfx[] = "ffn_moe_topk-";
+    static const size_t npfx  = sizeof(pfx) - 1;
+    if (t->type == GGML_TYPE_I32 && strncmp(t->name, pfx, npfx) == 0) {
+        if (ask) {
+            return true;
+        }
+        auto &        c  = ctx->moe_stats_cur[ctx->moe_stats_gen ? 1 : 0];
+        const int     il = atoi(t->name + npfx);
+        const int64_t k  = t->ne[0];
+        const int64_t n  = t->ne[1];
+        if (il >= 0 && il < (int) c.sel.size() && t->nb[0] == sizeof(int32_t) && t->ne[2] == 1 && t->ne[3] == 1 && n > 0) {
+            // the top-k view of the argsort: k ids per token, the rows nb[1] apart; one read of the whole span
+            const size_t row = t->nb[1] / sizeof(int32_t);
+            ctx->moe_stats_buf.resize((size_t) (n - 1) * row + (size_t) k);
+            ggml_backend_tensor_get(t, ctx->moe_stats_buf.data(), 0, ctx->moe_stats_buf.size() * sizeof(int32_t));
+            auto & sel = c.sel[il];
+            for (int64_t j = 0; j < n; j++) {
+                const int32_t * ids = ctx->moe_stats_buf.data() + (size_t) j * row;
+                for (int64_t e = 0; e < k; e++) {
+                    if (ids[e] >= 0 && (size_t) ids[e] < sel.size()) {
+                        sel[ids[e]]++;
+                    }
+                }
+            }
+            c.tokens[il] += (uint64_t) n;
+        }
+        return true;
+    }
+    if (ctx->moe_stats_user_cb) {
+        return ctx->moe_stats_user_cb(t, ask, ctx->moe_stats_user_ud);
+    }
+    return !ask; // not asked for; a computed tensor goes on
+}
+
+void llama_context::moe_stats_report(const char * label) {
+    if (!moe_stats_on) {
+        return;
+    }
+    static const char * phase[2] = { "prompt processing", "generation" };
+    for (int p = 0; p < 2; p++) {
+        auto & c   = moe_stats_cur[p];
+        auto & run = moe_stats_run[p];
+        if (c.max_tokens() == 0) {
+            continue;
+        }
+        for (size_t il = 0; il < c.sel.size(); il++) {
+            if (c.tokens[il] > 0) {
+                LLAMA_LOG_INFO("moe_stats: %s: %s: %s\n", label, phase[p], llama_moe_layer_line((int) il, c).c_str());
+            }
+        }
+        LLAMA_LOG_INFO("moe_stats: %s: %s, summary: %s\n", label, phase[p],
+            llama_moe_summary_line(c, run.max_tokens() > 0 ? &run : nullptr).c_str());
+        run.add(c);
+        c.clear();
+    }
+}
+
+void llama_moe_stats_report(llama_context * ctx, const char * label) {
+    if (ctx) {
+        ctx->moe_stats_report(label ? label : "");
+    }
 }
 
 bool llama_park_available(const llama_context * ctx) {

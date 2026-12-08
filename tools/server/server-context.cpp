@@ -807,6 +807,9 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        // the MoE expert usage of the request (LLAMA_MOE_STATS=1 only, docs/DECISIONS.md 68)
+        llama_moe_stats_report(ctx_tgt, string_format("slot %d, task %d", id, task ? task->id : -1).c_str());
     }
 
     json to_json(bool only_metrics = false) const {
