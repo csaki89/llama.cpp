@@ -1154,6 +1154,21 @@ ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_from_buft(struct ggml_conte
     return buffer;
 }
 
+ggml_backend_buffer_t ggml_backend_alloc_ctx_tensors_from_buft_cb(struct ggml_context * ctx, ggml_backend_buffer_type_t buft,
+        ggml_backend_alloc_part_cb cb, void * ud) {
+    GGML_ASSERT(ggml_get_no_alloc(ctx) == true);
+
+    int n_tensors = 0;
+    struct ggml_tensor ** tensors = ggml_backend_alloc_ctx_tensors_from_buft_collect(ctx, &n_tensors);
+    if (tensors == NULL) {
+        return NULL;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n_cb(buft, tensors, n_tensors, cb, ud);
+    free(tensors);
+    return buffer;
+}
+
 size_t ggml_backend_alloc_ctx_tensors_from_buft_size(struct ggml_context * ctx, ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(ggml_get_no_alloc(ctx) == true);
 

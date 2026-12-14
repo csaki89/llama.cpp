@@ -947,6 +947,10 @@ struct llama_model {
     // dual-buffer: (weight, original-format copy in a host buffer), registered with the scheduler
     std::vector<std::pair<struct ggml_tensor *, struct ggml_tensor *>> dual_weights;
 
+    // the loaded bytes of every weight instance, per buffer name: (instances, a hash of their names and bytes) (DECISIONS 69, a test
+    // of the single-read load; a CPU buffer that is not host-readable, e.g. the repack, is read from its memory)
+    std::map<std::string, std::pair<size_t, uint64_t>> weights_digest() const;
+
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 

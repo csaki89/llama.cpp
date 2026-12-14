@@ -35,6 +35,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <condition_variable>
 #include <mutex>
 #include <numeric>
 #include <regex>
@@ -42,6 +43,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -2070,6 +2072,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     break;
                 }
             }
+            // test hook (tests/test-load-once.cpp): without a device host buffer the copies go to the CPU buffer, so the copies and
+            // the single-read load can be tested on a CPU-only build
+            if (!ml.dual_host_buft && getenv("LLAMA_TEST_DUAL_CPU_HOST")) {
+                ml.dual_host_buft = ggml_backend_cpu_buffer_type();
+                ml.dual_host_dev  = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
             if (!ml.dual_host_buft) {
                 LLAMA_LOG_WARN("%s: --dual-buffer needs a device host buffer, none available, disabling it\n", __func__);
             }
@@ -2426,6 +2434,137 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const int64_t t_alloc_start_us = ggml_time_us();
     std::map<std::string, std::pair<int64_t, size_t>> alloc_timings; // per buffer name: time, bytes (only logging)
+    std::map<std::string, std::pair<int64_t, size_t>> alloc_timings_bg; // the same, allocated in the background
+
+    // the single-read load (DECISIONS 69): every weight is read from the file once, its other instances are made from memory, and
+    // the host buffers (the pinned ones are slow to allocate) are allocated in the background while the data comes in, in the
+    // same chunks as before (ggml_backend_alloc_ctx_tensors_from_buft). LLAMA_LOAD_ONCE=0: the old load (every instance from
+    // the file, the buffers allocated before)
+    const char * env_load_once = getenv("LLAMA_LOAD_ONCE");
+    const bool load_once = !ml.no_alloc && !ml.use_mmap && !ml.check_tensors && !ml.files.empty() &&
+        !(env_load_once && strcmp(env_load_once, "0") == 0);
+    if (!ml.no_alloc && !ml.files.empty()) {
+        if (load_once) {
+            LLAMA_LOG_INFO("%s: load: single read (every weight read from the file once, its other instances made from memory; host buffers allocated in the background)\n", __func__);
+        } else {
+            LLAMA_LOG_INFO("%s: load: every instance from the file (%s)\n", __func__,
+                ml.use_mmap ? "mmap: the instances are copied from the mapping" : ml.check_tensors ? "the tensor check reads every instance" : "LLAMA_LOAD_ONCE=0");
+        }
+    }
+    struct bg_alloc {
+        struct item {
+            ggml_context *             ctx;
+            ggml_backend_buffer_type_t buft;
+            size_t                     ctxs_idx; // in pimpl->ctxs_bufs
+            size_t                     planned;  // the size ggml_backend_alloc_ctx_tensors_from_buft allocates
+            size_t                     base;     // the background rank of its first tensor (the tensors in context order)
+            ggml_backend_buffer_t      buf   = nullptr;
+            std::vector<ggml_backend_buffer_t> parts; // the parts allocated so far (the caller's if a later one fails)
+            int                        ready = 0; // its first tensors that are in a part already
+            int64_t                    t_us  = 0;
+            int                        state = 0; // 0 waiting, 1 allocated, 2 failed
+            bool                       taken = false;
+        };
+        std::vector<item>       items;
+        std::mutex              mtx;
+        std::condition_variable cv;
+        std::thread             th;
+        bool                    cancel = false;
+
+        struct part_ud {
+            bg_alloc * self;
+            item *     it;
+        };
+        // a part is in (the pinned type: 4 GiB each): its tensors can be loaded before the rest of the buffer is there
+        static void on_part(void * ud, ggml_backend_buffer_t part, int /*first*/, int last) {
+            auto * p = (part_ud *) ud;
+            {
+                std::lock_guard<std::mutex> lk(p->self->mtx);
+                p->it->parts.push_back(part);
+                p->it->ready = last;
+            }
+            p->self->cv.notify_all();
+        }
+
+        void start() {
+            th = std::thread([this] {
+                for (auto & it : items) {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (cancel) {
+                            it.state = 2;
+                            continue;
+                        }
+                    }
+                    const int64_t t0 = ggml_time_us();
+                    part_ud ud = { this, &it };
+                    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft_cb(it.ctx, it.buft, on_part, &ud);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        it.buf   = buf;
+                        it.t_us  = ggml_time_us() - t0;
+                        it.state = buf ? 1 : 2;
+                        cancel   = cancel || !buf; // the load fails: no more allocations
+                    }
+                    cv.notify_all();
+                }
+            });
+        }
+
+        // the j-th tensor of item k is in a part (false: the allocation failed before it)
+        bool wait_tensor(size_t k, size_t j) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&] { return (size_t) items[k].ready > j || items[k].state != 0; });
+            return (size_t) items[k].ready > j;
+        }
+
+        // the whole buffer of item k (nullptr: failed)
+        ggml_backend_buffer_t wait(size_t k) {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv.wait(lk, [&] { return items[k].state != 0; });
+            items[k].taken = items[k].state == 1;
+            return items[k].state == 1 ? items[k].buf : nullptr;
+        }
+
+        ~bg_alloc() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                cancel = true;
+            }
+            if (th.joinable()) {
+                th.join();
+            }
+            for (auto & it : items) {
+                if (it.buf && !it.taken) {
+                    ggml_backend_buffer_free(it.buf); // a multi-buffer frees its parts
+                } else if (!it.buf) {
+                    for (auto * part : it.parts) {
+                        ggml_backend_buffer_free(part); // a failed allocation left its reported parts to us
+                    }
+                }
+            }
+        }
+    } bg;
+    size_t bg_ranks = 0; // the tensors of the background buffers
+    std::map<size_t, size_t> bg_of_ctx_bufs; // ctx_bufs index -> bg item
+    std::map<size_t, size_t> bg_of_ctxs_bufs; // pimpl->ctxs_bufs index -> bg item
+
+    // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
+    auto mlock_ctx_buffers = [&](ggml_context * ctx) {
+        std::vector<ggml_backend_buffer_t> lock_bufs;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
+                lock_bufs.push_back(t->buffer);
+            }
+        }
+        for (ggml_backend_buffer_t lock_buf : lock_bufs) {
+            pimpl->mlock_bufs.emplace_back(new llama_mlock);
+            auto & mlock_buf = pimpl->mlock_bufs.back();
+            mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
+            mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
+        }
+    };
+
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
         ggml_backend_buffer_type_t buft = ctx_key.buft;
         ggml_context * ctx = ctx_ptr.get();
@@ -2475,6 +2614,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
+        } else if (load_once && !ctx_key.lazy && ggml_backend_buft_is_host(buft)) {
+            // a host buffer: allocated in the background, the load waits for it before its first tensor
+            bg_of_ctx_bufs[ctx_bufs.size()]         = bg.items.size();
+            bg_of_ctxs_bufs[pimpl->ctxs_bufs.size()] = bg.items.size();
+            bg.items.push_back({ ctx, buft, pimpl->ctxs_bufs.size(), ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft), bg_ranks });
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                bg_ranks++;
+            }
         } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
@@ -2495,20 +2642,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
             }
-            // lock the buffers that hold the tensors: a multi_buffer has no base, and its parts are pageable memory when pinning fails
             if (use_mlock && !ml.no_alloc && ggml_backend_buffer_is_host(buf)) {
-                std::vector<ggml_backend_buffer_t> lock_bufs;
-                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                    if (t->buffer != nullptr && std::find(lock_bufs.begin(), lock_bufs.end(), t->buffer) == lock_bufs.end()) {
-                        lock_bufs.push_back(t->buffer);
-                    }
-                }
-                for (ggml_backend_buffer_t lock_buf : lock_bufs) {
-                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                    auto & mlock_buf = pimpl->mlock_bufs.back();
-                    mlock_buf->init   (ggml_backend_buffer_get_base(lock_buf));
-                    mlock_buf->grow_to(ggml_backend_buffer_get_size(lock_buf));
-                }
+                mlock_ctx_buffers(ctx);
             }
             bufs.emplace_back(buf);
         }
@@ -2532,6 +2667,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
+    // the background allocation of the host buffers starts (in the order of the contexts; the load reads them in this order)
+    const int64_t t_bg_start_us = ggml_time_us();
+    if (!bg.items.empty()) {
+        bg.start();
+    }
+
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
 
@@ -2548,9 +2689,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
 
-    // print memory requirements per buffer type
-    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
-        for (auto & buf: bufs) {
+    // print memory requirements per buffer type (a buffer allocated in the background: its planned size, the same allocation)
+    for (size_t i = 0; i < pimpl->ctxs_bufs.size(); ++i) {
+        const auto it_bg = bg_of_ctxs_bufs.find(i);
+        if (it_bg != bg_of_ctxs_bufs.end()) {
+            const auto & it = bg.items[it_bg->second];
+            LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(it.buft), it.planned / 1024.0 / 1024.0);
+            continue;
+        }
+        for (auto & buf : pimpl->ctxs_bufs[i].second) {
             LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB\n",
                 __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
         }
@@ -2560,46 +2707,126 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         return true;
     }
 
-    // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
-    if (!ml.use_mmap) {
-        std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [](const auto & x) {
-            const auto & bufs = x.second;
-            return !bufs.empty() && !ggml_backend_buffer_is_host(bufs[0]);
-        });
-    }
-
     // load tensor data
     const int64_t t_data_start_us = ggml_time_us();
-    for (auto & [ctx, bufs] : ctx_bufs) {
-        if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+    if (load_once) {
+        // the j-th tensor of a background context is in its part of the buffer
+        auto wait_ready = [&](size_t i, size_t j) {
+            const size_t k = bg_of_ctx_bufs.at(i);
+            if (!bg.wait_tensor(k, j)) {
+                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(bg.items[k].buft)));
+            }
+        };
+        std::vector<int> ready_rank(ctx_bufs.size(), -1);
+        for (const auto & [i, k] : bg_of_ctx_bufs) {
+            ready_rank[i] = (int) bg.items[k].base;
+        }
+        if (!ml.load_all_data_once(ctx_bufs, ready_rank, wait_ready, use_mlock ? &pimpl->mlock_mmaps : NULL,
+                params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+        // the background buffers are whole: each goes to its context (the same steps as a buffer allocated above)
+        for (const auto & [i, k] : bg_of_ctx_bufs) {
+            ggml_backend_buffer_t buf = bg.wait(k);
+            auto & it = bg.items[k];
+            if (buf == nullptr) {
+                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(it.buft)));
+            }
+            auto & at = alloc_timings_bg[ggml_backend_buffer_name(buf)];
+            at.first  += it.t_us;
+            at.second += ggml_backend_buffer_get_size(buf);
+            if (use_mlock && ggml_backend_buffer_is_host(buf)) {
+                mlock_ctx_buffers(it.ctx);
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (strcmp(ggml_backend_buffer_name(buf), ggml_backend_buft_name(it.buft)) != 0) {
+                LLAMA_LOG_WARN("%s: load: the %s buffer (%.2f MiB) was allocated as %s\n", __func__, ggml_backend_buft_name(it.buft),
+                    ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0, ggml_backend_buffer_name(buf));
+            }
+            pimpl->ctxs_bufs[it.ctxs_idx].second.emplace_back(buf);
+            ctx_bufs[i].second = { buf };
+        }
+    } else {
+        // without mmap, load non-host buffers first: their tensors go through a staging buffer, which is cheapest while the fewest weights are resident
+        if (!ml.use_mmap) {
+            std::stable_partition(ctx_bufs.begin(), ctx_bufs.end(), [](const auto & x) {
+                const auto & bufs = x.second;
+                return !bufs.empty() && !ggml_backend_buffer_is_host(bufs[0]);
+            });
+        }
+        for (auto & [ctx, bufs] : ctx_bufs) {
+            if (!ml.load_all_data(ctx, bufs, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
+                return false;
+            }
         }
     }
     {
-        // load timing: where the time of the weights goes, per buffer (a weight has one instance per buffer it is in, and each
-        // instance is read from the file); "set" is the copy into a host buffer, the repack (CPU_REPACK) or issuing an upload
+        // load timing: where the time of the weights goes, per buffer (a weight has one instance per buffer it is in). Old load:
+        // each instance is read from the file, "set" is the copy into a host buffer, the repack (CPU_REPACK) or issuing an
+        // upload. Single read: an instance is read from the file or made from memory; "set" is summed over the worker threads,
+        // "total" is the span of the buffer (the buffers overlap), "alloc ... bg" was in the background
         const int64_t t_end_us = ggml_time_us();
-        size_t bytes_all = 0;
+        size_t bytes_file_all = 0;
+        size_t bytes_mem_all  = 0;
         int64_t t_read_all = 0;
+        int64_t t_set_all  = 0;
         for (const auto & [name, lt] : ml.load_timings) {
-            const auto it_a = alloc_timings.find(name);
+            const auto it_a  = alloc_timings.find(name);
+            const auto it_bg = alloc_timings_bg.find(name);
             const double t_alloc_ms = it_a != alloc_timings.end() ? it_a->second.first / 1000.0 : 0.0;
-            LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB in %4zu tensors: alloc %8.1f ms, file read %8.1f ms (%.2f GiB/s), set %8.1f ms, upload wait %8.1f ms, total %8.1f ms\n",
-                __func__, name.c_str(), lt.bytes / 1048576.0, lt.n_tensors, t_alloc_ms, lt.t_read_us / 1000.0,
-                lt.t_read_us > 0 ? (lt.bytes / 1073741824.0) / (lt.t_read_us / 1e6) : 0.0,
+            char bg_txt[64] = "";
+            if (it_bg != alloc_timings_bg.end()) {
+                snprintf(bg_txt, sizeof(bg_txt), " + %.1f ms bg", it_bg->second.first / 1000.0);
+            }
+            LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB in %4zu tensors: alloc %8.1f ms%s, file read %8.1f ms (%.2f GiB/s; %.2f MiB in %zu from the file, %.2f MiB in %zu from memory), set %8.1f ms, upload wait %8.1f ms, total %8.1f ms\n",
+                __func__, name.c_str(), lt.bytes / 1048576.0, lt.n_tensors, t_alloc_ms, bg_txt, lt.t_read_us / 1000.0,
+                lt.t_read_us > 0 ? (lt.bytes_file / 1073741824.0) / (lt.t_read_us / 1e6) : 0.0,
+                lt.bytes_file / 1048576.0, lt.n_file, lt.bytes_mem / 1048576.0, lt.n_mem,
                 lt.t_set_us / 1000.0, lt.t_wait_us / 1000.0, lt.t_total_us / 1000.0);
-            bytes_all  += lt.bytes;
-            t_read_all += lt.t_read_us;
+            if (!lt.mem_by_type.empty()) {
+                std::string types;
+                for (const auto & [type, nb] : lt.mem_by_type) {
+                    types += format("%s%s %zu (%.2f MiB)", types.empty() ? "" : ", ", ggml_type_name((ggml_type) type), nb.first, nb.second / 1048576.0);
+                }
+                LLAMA_LOG_INFO("%s: load timing: %-12s from memory by type: %s\n", __func__, name.c_str(), types.c_str());
+            }
+            bytes_file_all += lt.bytes_file;
+            bytes_mem_all  += lt.bytes_mem;
+            t_read_all     += lt.t_read_us;
+            t_set_all      += lt.t_set_us;
         }
-        for (const auto & [name, at] : alloc_timings) {
-            if (ml.load_timings.count(name) == 0) {
-                LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB allocated in %.1f ms, nothing loaded into it\n", __func__, name.c_str(),
-                    at.second / 1048576.0, at.first / 1000.0);
+        for (const auto * at_map : { &alloc_timings, &alloc_timings_bg }) {
+            for (const auto & [name, at] : *at_map) {
+                if (ml.load_timings.count(name) == 0) {
+                    LLAMA_LOG_INFO("%s: load timing: %-12s %9.2f MiB allocated in %.1f ms%s, nothing loaded into it\n", __func__, name.c_str(),
+                        at.second / 1048576.0, at.first / 1000.0, at_map == &alloc_timings_bg ? " (bg)" : "");
+                }
             }
         }
-        LLAMA_LOG_INFO("%s: load timing: placement and tensors %.1f ms, buffer allocation %.1f ms, data %.1f ms (%.2f GiB from the file, read %.1f ms)\n",
-            __func__, (t_alloc_start_us - t_tensors_start_us) / 1000.0, (t_data_start_us - t_alloc_start_us) / 1000.0,
-            (t_end_us - t_data_start_us) / 1000.0, bytes_all / 1073741824.0, t_read_all / 1000.0);
+        int64_t t_bg_all = 0;
+        for (const auto & [name, at] : alloc_timings_bg) {
+            t_bg_all += at.first;
+        }
+        LLAMA_LOG_INFO("%s: load timing: placement and tensors %.1f ms, buffer allocation %.1f ms (+ %.1f ms in the background, during the data), data %.1f ms (%.2f GiB from the file, read %.1f ms; %.2f GiB from memory, set %.1f ms on %d threads)\n",
+            __func__, (t_alloc_start_us - t_tensors_start_us) / 1000.0, (t_bg_start_us - t_alloc_start_us) / 1000.0,
+            t_bg_all / 1000.0,
+            (t_end_us - t_data_start_us) / 1000.0, bytes_file_all / 1073741824.0, t_read_all / 1000.0,
+            bytes_mem_all / 1073741824.0, t_set_all / 1000.0, load_once ? ml.load_threads : 1);
+        if (load_once) {
+            // a weight read twice: its instances differ in type or size (not expected; named, with the count and the size)
+            if (ml.load_n_again > 0) {
+                LLAMA_LOG_WARN("%s: load: %zu instances (%.2f MiB) read from the file again: another type or size than the weight's other instance\n",
+                    __func__, ml.load_n_again, ml.load_bytes_again / 1048576.0);
+            }
+            LLAMA_LOG_INFO("%s: load: single read: %.2f GiB from the file, %.2f GiB made from memory (%zu instances, %.2f MiB of them from a read buffer: no host instance in the original format), %zu read again, read buffers at most %.2f MiB\n",
+                __func__, bytes_file_all / 1073741824.0, bytes_mem_all / 1073741824.0, [&] {
+                    size_t n = 0;
+                    for (const auto & [name, lt] : ml.load_timings) {
+                        n += lt.n_mem;
+                    }
+                    return n;
+                }(), ml.load_bytes_mem_buf / 1048576.0, ml.load_n_again, ml.load_staging_peak / 1048576.0);
+        }
     }
 
     if (use_mmap_buffer) {
@@ -2696,6 +2923,44 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     return true;
+}
+
+std::map<std::string, std::pair<size_t, uint64_t>> llama_model::weights_digest() const {
+    std::map<std::string, std::pair<size_t, uint64_t>> res;
+    std::vector<uint8_t> tmp;
+    for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            if (t->buffer == nullptr || t->data == nullptr) {
+                continue;
+            }
+            const size_t n = ggml_nbytes(t);
+            const uint8_t * data = nullptr;
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (ggml_backend_buffer_is_host(t->buffer) || !dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                data = (const uint8_t *) t->data;
+            } else {
+                tmp.resize(n);
+                ggml_backend_tensor_get(t, tmp.data(), 0, n);
+                data = tmp.data();
+            }
+            // FNV-1a over the name and the bytes; summed per buffer, so the order of the tensors does not matter
+            uint64_t h = 1469598103934665603ull;
+            for (const char * p = ggml_get_name(t); *p; ++p) {
+                h = (h ^ (uint8_t) *p) * 1099511628211ull;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                h = (h ^ data[i]) * 1099511628211ull;
+            }
+            auto & r = res[ggml_backend_buffer_name(t->buffer)];
+            r.first++;
+            r.second += h;
+        }
+    }
+    return res;
+}
+
+std::map<std::string, std::pair<size_t, uint64_t>> llama_model_weights_digest(const struct llama_model * model) {
+    return model->weights_digest();
 }
 
 static void flex_swap_storage(ggml_tensor * a, ggml_tensor * b) {

@@ -10,6 +10,9 @@ typedef struct ggml_backend_buffer_type * ggml_backend_buffer_type_t;
 typedef struct      ggml_backend_buffer * ggml_backend_buffer_t;
 typedef struct             ggml_backend * ggml_backend_t;
 
+// dual-buffer fork: a part of a buffer allocated for a list of tensors, with the tensors [first, last) of the list placed in it
+typedef void (*ggml_backend_alloc_part_cb)(void * ud, ggml_backend_buffer_t part, int first, int last);
+
 // Tensor allocator
 struct ggml_tallocr {
     ggml_backend_buffer_t buffer;
@@ -80,6 +83,10 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 GGML_API size_t                       ggml_backend_alloc_ctx_tensors_from_buft_size(struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
 // returns NULL on failure or if all tensors in ctx are already allocated or zero-sized
 GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors_from_buft(struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
+// dual-buffer fork: the same, reporting each part as it is allocated (ggml_backend_buft_alloc_buffer_n_cb; first and last count
+// the tensors of the context in order)
+GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors_from_buft_cb(struct ggml_context * ctx, ggml_backend_buffer_type_t buft,
+                                                                                ggml_backend_alloc_part_cb cb, void * ud);
 GGML_API struct ggml_backend_buffer * ggml_backend_alloc_ctx_tensors(struct ggml_context * ctx, ggml_backend_t backend);
 
 #ifdef  __cplusplus

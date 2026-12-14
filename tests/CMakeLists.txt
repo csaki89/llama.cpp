@@ -289,6 +289,8 @@ llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-park-state.cpp  LABEL behavior)
 llama_build_and_test(test-moe-stats.cpp   LABEL behavior)
+llama_build_and_test(test-load-plan.cpp   LABEL behavior)
+llama_build_and_test(test-load-once.cpp   LABEL behavior)
 llama_build_and_test(test-park-hybrid.cpp LABEL behavior)
 llama_build_and_test(test-park-all.cpp    LABEL behavior)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)

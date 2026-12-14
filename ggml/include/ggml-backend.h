@@ -37,6 +37,11 @@ extern "C" {
     GGML_API const char *          ggml_backend_buft_name            (ggml_backend_buffer_type_t buft);
     GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer    (ggml_backend_buffer_type_t buft, size_t size);
     GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n  (ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+    // dual-buffer fork: the same allocation; cb(ud, part, first, last) after each part is allocated and the tensors [first, last)
+    // of the list are placed in it (with a buffer type's own alloc_buffer_n: once, at the end). If a later part fails, the
+    // reported parts are not freed: they are the caller's (it may be writing into them). ggml_backend_alloc_part_cb: ggml-alloc.h
+    GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_cb(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors,
+                                                                     ggml_backend_alloc_part_cb cb, void * ud);
     GGML_API size_t                ggml_backend_buft_get_alignment   (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_max_size    (ggml_backend_buffer_type_t buft);
     GGML_API size_t                ggml_backend_buft_get_alloc_size  (ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);

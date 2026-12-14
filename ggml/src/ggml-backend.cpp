@@ -98,7 +98,10 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
 
 // default implementation of alloc_buffer_n
 // allocates tensors from a list into one or more buffers of the given type
-static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+// dual-buffer fork: cb (optional) is called after each part is allocated and its tensors placed; a reported part is the caller's
+// if a later one fails (it may be in use), only the parts not reported are freed then
+static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors,
+        ggml_backend_alloc_part_cb cb = nullptr, void * cb_ud = nullptr) {
     const ggml_backend_buft_alloc_buffer_n_plan_t plan = ggml_backend_buft_alloc_buffer_n_plan(buft, tensors, n_tensors);
 
     std::vector<ggml_backend_buffer_t> buffers;
@@ -109,7 +112,9 @@ static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backe
         if (buffer == NULL) {
             GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(buft), item.size);
             for (ggml_backend_buffer_t b : buffers) {
-                ggml_backend_buffer_free(b);
+                if (!cb) {
+                    ggml_backend_buffer_free(b);
+                }
             }
             return NULL;
         }
@@ -145,13 +150,18 @@ static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backe
         if (t_failed != NULL) {
             GGML_LOG_ERROR("%s: failed to initialize tensor %s\n", __func__, t_failed->name);
             for (ggml_backend_buffer_t b : buffers) {
-                ggml_backend_buffer_free(b);
+                if (!cb) {
+                    ggml_backend_buffer_free(b);
+                }
             }
             ggml_backend_buffer_free(buffer);
             return NULL;
         }
 
         buffers.push_back(buffer);
+        if (cb) {
+            cb(cb_ud, buffer, item.first, item.last);
+        }
     }
 
     if (buffers.empty()) {
@@ -183,6 +193,20 @@ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n(ggml_backend_buffer_type_
         return buft->iface.alloc_buffer_n(buft, tensors, n_tensors);
     }
     return ggml_backend_buft_alloc_buffer_n_default(buft, tensors, n_tensors);
+}
+
+ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_cb(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors,
+        ggml_backend_alloc_part_cb cb, void * cb_ud) {
+    GGML_ASSERT(buft);
+    if (buft->iface.alloc_buffer_n) {
+        // a buffer type's own allocation: one report at the end
+        ggml_backend_buffer_t buf = buft->iface.alloc_buffer_n(buft, tensors, n_tensors);
+        if (buf && cb) {
+            cb(cb_ud, buf, 0, n_tensors);
+        }
+        return buf;
+    }
+    return ggml_backend_buft_alloc_buffer_n_default(buft, tensors, n_tensors, cb, cb_ud);
 }
 
 size_t ggml_backend_buft_get_alignment(ggml_backend_buffer_type_t buft) {

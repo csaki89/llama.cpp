@@ -755,6 +755,72 @@ static void test_buft_alloc_buffer_n_multi_buffer() {
     }
 }
 
+// dual-buffer fork: the per-part report (ggml_backend_buft_alloc_buffer_n_cb) gives the same allocation as
+// ggml_backend_buft_alloc_buffer_n, part by part in order, each part with its tensors already placed in it
+struct part_report {
+    std::vector<std::pair<int, int>>   ranges;
+    std::vector<ggml_backend_buffer_t> parts;
+    ggml_tensor **                     tensors = nullptr;
+    bool                               placed  = true;
+};
+
+static void on_part(void * ud, ggml_backend_buffer_t part, int first, int last) {
+    auto * r = (part_report *) ud;
+    r->ranges.emplace_back(first, last);
+    r->parts.push_back(part);
+    for (int i = first; i < last; ++i) {
+        r->placed = r->placed && r->tensors[i]->buffer == part && r->tensors[i]->data != nullptr;
+    }
+}
+
+static void test_buft_alloc_buffer_n_cb_parts() {
+    dummy_backend backend      = dummy_backend_init(16);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 8);
+    x[1] = make_input_with_size(ctx, 8);
+    x[2] = make_input_with_size(ctx, 8);
+    x[3] = make_input_with_size(ctx, 8);
+    assign_names(ctx);
+
+    ggml_tensor * tensors[4] = { x[0], x[1], x[2], x[3] };
+    part_report r;
+    r.tensors = tensors;
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer_n_cb(&backend.buffer_type, tensors, 4, on_part, &r));
+    GGML_ASSERT(buffer != nullptr);
+    GGML_ASSERT(ggml_backend_buffer_is_multi_buffer(buffer.get()));
+    GGML_ASSERT(backend.context->buffers.size() == 2);
+    GGML_ASSERT(ggml_backend_buffer_get_size(buffer.get()) == 32);
+    GGML_ASSERT((r.ranges == std::vector<std::pair<int, int>>{ { 0, 2 }, { 2, 4 } }));
+    GGML_ASSERT(r.placed);
+    for (int i = 0; i < 4; i++) {
+        for (int j = i + 1; j < 4; j++) {
+            GGML_ASSERT(!memory_overlap(tensors[i], tensors[j]));
+        }
+    }
+}
+
+// a buffer type's own alloc_buffer_n: one report at the end, for all tensors
+static void test_buft_alloc_buffer_n_cb_custom_override() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.buffer_type.iface.alloc_buffer_n = dummy_backend_buffer_type_alloc_buffer_n_custom;
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[2];
+    x[0] = make_input_with_size(ctx, 8);
+    x[1] = make_input_with_size(ctx, 8);
+    assign_names(ctx);
+
+    ggml_tensor * tensors[2] = { x[0], x[1] };
+    part_report r;
+    r.tensors = tensors;
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer_n_cb(&backend.buffer_type, tensors, 2, on_part, &r));
+    GGML_ASSERT(buffer != nullptr);
+    GGML_ASSERT((r.ranges == std::vector<std::pair<int, int>>{ { 0, 2 } }));
+    GGML_ASSERT(r.parts.size() == 1 && r.parts[0] == buffer.get());
+}
+
 // Check that allocating tensors with zero total size returns nullptr
 static void test_buft_alloc_buffer_n_zero_size() {
     dummy_backend backend      = dummy_backend_init(SIZE_MAX);
@@ -1123,6 +1189,8 @@ int main() {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
+    run("test_buft_alloc_buffer_n_cb_parts", test_buft_alloc_buffer_n_cb_parts);
+    run("test_buft_alloc_buffer_n_cb_custom_override", test_buft_alloc_buffer_n_cb_custom_override);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
     run("test_buft_alloc_buffer_n_already_allocated", test_buft_alloc_buffer_n_already_allocated);
     run("test_buft_alloc_buffer_n_views", test_buft_alloc_buffer_n_views);

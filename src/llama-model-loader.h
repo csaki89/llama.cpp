@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <regex>
 #include <set>
@@ -206,15 +207,32 @@ struct llama_model_loader {
     // load timing per buffer (type) name, filled by load_all_data and logged by load_tensors (only logging, DECISIONS 67):
     // bytes loaded, time in the file reads, in setting the data (a host copy, the repack, an upload issued), waiting for the
     // async uploads, and the whole
+    // the single-read load (DECISIONS 69) also counts where the data came from: the file, or memory (a host instance or a read
+    // buffer of the same weight), by ggml type; its set time is summed over the worker threads, its total is the span from the
+    // first to the last tensor of the buffer (the buffers overlap)
     struct load_timing {
         size_t  bytes      = 0;
         size_t  n_tensors  = 0;
+        size_t  bytes_file = 0;
+        size_t  n_file     = 0;
+        size_t  bytes_mem  = 0;
+        size_t  n_mem      = 0;
         int64_t t_read_us  = 0;
         int64_t t_set_us   = 0;
         int64_t t_wait_us  = 0;
         int64_t t_total_us = 0;
+        int64_t t_first_us = 0; // single-read load: the span
+        int64_t t_last_us  = 0;
+        std::map<int, std::pair<size_t, size_t>> mem_by_type; // ggml type -> instances, bytes made from memory
     };
     std::map<std::string, load_timing> load_timings;
+    // the single-read load: the worker threads, the summary of its plan, the instances loaded by the old path (lazy contexts)
+    int    load_threads   = 0;
+    size_t load_n_again   = 0;
+    size_t load_bytes_again = 0;
+    size_t load_n_mem_buf = 0;
+    size_t load_bytes_mem_buf = 0;
+    size_t load_staging_peak = 0; // the most bytes in read buffers at once
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
@@ -316,6 +334,24 @@ struct llama_model_loader {
     bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,
+            llama_mlocks * lmlocks,
+            llama_progress_callback progress_callback,
+            void * progress_callback_user_data);
+
+    // a weight whose bytes are not the file's: writes them into t (t->buffer null: into t->data) and returns true. The fork has
+    // none; ollama-dualbuf's patch 005 hooks its compat layer's load ops here (the old path calls that layer itself)
+    bool load_data_override(ggml_tensor * t, size_t offs);
+
+    // the single-read load of all contexts (no mmap, no tensor check; DECISIONS 69): every weight is read from the file once,
+    // its other instances are made from memory (copies and the repack on worker threads, uploads from the host instance).
+    // ready_rank[i] >= 0: the buffer of context i is allocated in the background, part by part; its j-th tensor has the
+    // background rank ready_rank[i] + j (the ranks of all background contexts follow each other in the order they are
+    // allocated in), and wait_ready(i, j) blocks until that tensor is in a part (it throws if the allocation failed). The caller
+    // attaches the whole buffers afterwards. Contexts with lazy tensors take the old path.
+    bool load_all_data_once(
+            std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> & ctx_bufs,
+            const std::vector<int> & ready_rank,
+            const std::function<void(size_t, size_t)> & wait_ready,
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
