@@ -30,7 +30,20 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
+#include <fcntl.h>
+
 #include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <map>
+#include <set>
 
 #include <algorithm>
 #include <cinttypes>
@@ -378,10 +391,6 @@ llama_context::llama_context(
     if (const char * env = getenv("LLAMA_MOE_STATS")) {
         if (atoi(env) != 0 && hparams.n_expert > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             moe_stats_on      = true;
-            moe_stats_user_cb = cparams.cb_eval;
-            moe_stats_user_ud = cparams.cb_eval_user_data;
-            cparams.cb_eval           = moe_stats_cb;
-            cparams.cb_eval_user_data = this;
             for (auto & c : moe_stats_cur) {
                 c.resize((int) hparams.n_layer(), (int) hparams.n_expert);
             }
@@ -392,6 +401,19 @@ llama_context::llama_context(
                 "the eval callback syncs after every MoE layer, the speed is not the usual one\n",
                 __func__, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used_max());
         }
+    }
+    // the MoE expert trace (docs/DECISIONS.md 70): the same callback, the raw counts to a file (JSON lines)
+    if (const char * env = getenv("LLAMA_MOE_TRACE")) {
+        if (env[0] != '\0' && strcmp(env, "0") != 0 && hparams.n_expert > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                !model.no_alloc()) { // not the fit probes
+            moe_trace_open(env);
+        }
+    }
+    if (moe_stats_on || moe_trace_fd >= 0) {
+        moe_stats_user_cb = cparams.cb_eval;
+        moe_stats_user_ud = cparams.cb_eval_user_data;
+        cparams.cb_eval           = moe_stats_cb;
+        cparams.cb_eval_user_data = this;
     }
 
     cparams.ctx_other = nullptr;
@@ -842,10 +864,13 @@ llama_context::llama_context(
     // a park of another context on this model parks this one's own parts too (docs/DECISIONS.md 64)
     model.ctx_register(this);
     graph_model_epoch = model.placement_epoch();
+
+    moe_trace_placement("load");
 }
 
 llama_context::~llama_context() {
     model.ctx_unregister(this);
+    moe_trace_close();
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -2630,6 +2655,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     moe_stats_gen = ubatch.n_tokens <= std::max<uint32_t>(1, ubatch.n_seqs_unq); // one token per sequence
+    if (moe_trace_fd >= 0) {
+        // a placement change since the last ubatch (flex move, demote, ...) is written before the counts made under it
+        if (model.placement_epoch() != moe_trace_epoch) {
+            moe_trace_placement(parked ? "parked" : "change");
+        }
+        moe_trace_pl[moe_stats_gen ? 1 : 0].insert(moe_trace_seq);
+    }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
@@ -5709,7 +5741,12 @@ bool llama_memory_reserve(llama_context * ctx, uint32_t n_tokens) {
 }
 
 bool llama_park(llama_context * ctx, bool park) {
-    return ctx ? ctx->park(park) : false;
+    if (!ctx) {
+        return false;
+    }
+    const bool ok = ctx->park(park);
+    ctx->moe_trace_placement(park ? "park" : "unpark"); // written if it changed (docs/DECISIONS.md 70)
+    return ok;
 }
 
 bool llama_move_device(llama_context * ctx, const char * device) {
@@ -5734,7 +5771,9 @@ bool llama_move_device(llama_context * ctx, const char * device) {
         ctx->move_refused(std::string("no device ") + device);
         return false;
     }
-    return ctx->move_device(dev);
+    const bool ok = ctx->move_device(dev);
+    ctx->moe_trace_placement("move"); // written if it changed (docs/DECISIONS.md 70)
+    return ok;
 }
 
 const char * llama_move_device_error(const llama_context * ctx) {
@@ -5759,25 +5798,37 @@ bool llama_context::moe_stats_cb(struct ggml_tensor * t, bool ask, void * user_d
         if (ask) {
             return true;
         }
-        auto &        c  = ctx->moe_stats_cur[ctx->moe_stats_gen ? 1 : 0];
+        const int     p  = ctx->moe_stats_gen ? 1 : 0;
         const int     il = atoi(t->name + npfx);
         const int64_t k  = t->ne[0];
         const int64_t n  = t->ne[1];
-        if (il >= 0 && il < (int) c.sel.size() && t->nb[0] == sizeof(int32_t) && t->ne[2] == 1 && t->ne[3] == 1 && n > 0) {
+        if (il >= 0 && il < (int) ctx->model.hparams.n_layer() && t->nb[0] == sizeof(int32_t) && t->ne[2] == 1 &&
+                t->ne[3] == 1 && n > 0) {
             // the top-k view of the argsort: k ids per token, the rows nb[1] apart; one read of the whole span
             const size_t row = t->nb[1] / sizeof(int32_t);
             ctx->moe_stats_buf.resize((size_t) (n - 1) * row + (size_t) k);
             ggml_backend_tensor_get(t, ctx->moe_stats_buf.data(), 0, ctx->moe_stats_buf.size() * sizeof(int32_t));
-            auto & sel = c.sel[il];
-            for (int64_t j = 0; j < n; j++) {
-                const int32_t * ids = ctx->moe_stats_buf.data() + (size_t) j * row;
-                for (int64_t e = 0; e < k; e++) {
-                    if (ids[e] >= 0 && (size_t) ids[e] < sel.size()) {
-                        sel[ids[e]]++;
+            // the LLAMA_MOE_STATS counters and the trace's own (docs/DECISIONS.md 68, 70)
+            llama_moe_counts * cs[2] = { ctx->moe_stats_on ? &ctx->moe_stats_cur[p] : nullptr,
+                                         ctx->moe_trace_fd >= 0 ? &ctx->moe_trace_cur[p] : nullptr };
+            for (auto * c : cs) {
+                if (!c || il >= (int) c->sel.size()) {
+                    continue;
+                }
+                auto & sel = c->sel[il];
+                for (int64_t j = 0; j < n; j++) {
+                    const int32_t * ids = ctx->moe_stats_buf.data() + (size_t) j * row;
+                    for (int64_t e = 0; e < k; e++) {
+                        if (ids[e] >= 0 && (size_t) ids[e] < sel.size()) {
+                            sel[ids[e]]++;
+                        }
                     }
                 }
+                c->tokens[il] += (uint64_t) n;
+                if (c == cs[1] && (size_t) il < ctx->moe_trace_k.size()) {
+                    ctx->moe_trace_k[il] = (uint32_t) k;
+                }
             }
-            c.tokens[il] += (uint64_t) n;
         }
         return true;
     }
@@ -5813,6 +5864,204 @@ void llama_context::moe_stats_report(const char * label) {
 void llama_moe_stats_report(llama_context * ctx, const char * label) {
     if (ctx) {
         ctx->moe_stats_report(label ? label : "");
+    }
+}
+
+// the MoE expert trace (docs/DECISIONS.md 70)
+static int moe_trace_ctx_n = 0; // the contexts of the process with a trace, the "ctx" of the lines
+
+void llama_context::moe_trace_open(const char * path) {
+#ifdef _WIN32
+    moe_trace_fd = _open(path, _O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    moe_trace_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+#endif
+    if (moe_trace_fd < 0) {
+        LLAMA_LOG_WARN("%s: moe_trace: the trace file cannot be opened (%s), no trace\n", __func__, strerror(errno));
+        return;
+    }
+    const auto & hparams = model.hparams;
+    for (auto & c : moe_trace_cur) {
+        c.resize((int) hparams.n_layer(), (int) hparams.n_expert);
+    }
+    moe_trace_k.assign(hparams.n_layer(), 0);
+    moe_trace_ids.ctx = ++moe_trace_ctx_n;
+#ifdef _WIN32
+    moe_trace_ids.pid = (int64_t) _getpid();
+#else
+    moe_trace_ids.pid = (int64_t) getpid();
+#endif
+    auto & m = moe_trace_model;
+    char buf[256];
+    m.name = llama_model_meta_val_str(&model, "general.name", buf, sizeof(buf)) >= 0 ? buf : "";
+    m.arch = llm_arch_name(model.arch);
+    llama_model_desc(&model, buf, sizeof(buf));
+    m.desc   = buf;
+    m.params = model.n_elements();
+    m.bytes  = model.size();
+    m.make_id();
+    // the MoE layers: the ones with expert tensors
+    for (uint32_t il = 0; il < hparams.n_layer(); il++) {
+        const std::string pfx = "blk." + std::to_string(il) + ".";
+        for (const auto & [name, t] : model.tensors_by_name) {
+            if (name.compare(0, pfx.size(), pfx) == 0 && name.find("_exps", pfx.size()) != std::string::npos) {
+                moe_trace_layers.push_back((int) il);
+                break;
+            }
+        }
+    }
+    LLAMA_LOG_INFO("%s: moe_trace: the router's expert choices of every request and phase and the expert placement go to the "
+        "trace file as JSON lines (model %s, %zu MoE layers, %u experts); the eval callback syncs after every MoE layer, the "
+        "speed is not the usual one\n", __func__, m.id.c_str(), moe_trace_layers.size(), hparams.n_expert);
+}
+
+void llama_context::moe_trace_close() {
+    if (moe_trace_fd >= 0) {
+#ifdef _WIN32
+        _close(moe_trace_fd);
+#else
+        close(moe_trace_fd);
+#endif
+        moe_trace_fd = -1;
+    }
+}
+
+void llama_context::moe_trace_write(const std::string & line) {
+    // one write per line (O_APPEND): the lines of several processes on one file do not mix
+    const char * p = line.data();
+    size_t left = line.size();
+    while (left > 0 && moe_trace_fd >= 0) {
+#ifdef _WIN32
+        const int n = _write(moe_trace_fd, p, (unsigned) std::min<size_t>(left, 1u << 30));
+#else
+        const ssize_t n = write(moe_trace_fd, p, left);
+#endif
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            LLAMA_LOG_WARN("%s: moe_trace: write failed (%s), the trace stops\n", __func__, strerror(errno));
+            moe_trace_close();
+            return;
+        }
+        p += n;
+        left -= (size_t) n;
+    }
+}
+
+static int64_t moe_trace_now_ms() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void llama_context::moe_trace_placement(const char * reason) {
+    if (moe_trace_fd < 0) {
+        return;
+    }
+    moe_trace_epoch = model.placement_epoch();
+    const auto & hparams = model.hparams;
+
+    // where a weight is: its buffer's type; "gpu" for a device buffer, "cpu" for any host-side one (plain, pinned, repacked)
+    auto add = [](llama_moe_trace_where & w, const ggml_tensor * t) {
+        const size_t nbytes = ggml_nbytes(t);
+        if (!t->buffer) {
+            w.add("none", false, nbytes);
+            return;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const bool gpu = !ggml_backend_buffer_is_host(t->buffer) && dev &&
+            ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        w.add(ggml_backend_buft_name(buft), gpu, nbytes);
+    };
+    // the original-format host copies (op offload): the dual-buffer copies, and the ones of the flex layers that are off
+    std::map<const ggml_tensor *, const ggml_tensor *> host;
+    for (const auto & [w, h] : model.dual_weights) {
+        host[w] = h;
+    }
+    std::set<int> flex;
+    for (int il : model.flex_layers()) {
+        flex.insert(il);
+        for (const auto & [w, h] : model.flex_host_alts(il)) {
+            if (h) {
+                host[w] = h;
+            }
+        }
+    }
+
+    llama_moe_trace_placement pl;
+    pl.model         = moe_trace_model;
+    pl.parked        = parked;
+    pl.n_layer       = hparams.n_layer();
+    pl.n_expert      = hparams.n_expert;
+    pl.n_expert_used = hparams.n_expert_used_max();
+    pl.layers.resize(hparams.n_layer());
+    for (uint32_t il = 0; il < hparams.n_layer(); il++) {
+        auto & l = pl.layers[il];
+        l.il       = (int) il;
+        l.n_expert = hparams.n_expert;
+        l.n_used   = hparams.n_expert_used(il);
+        l.flex     = flex.count((int) il) ? (model.flex_whole((int) il) ? "layer" : "exps") : "none";
+    }
+    for (const auto & [name, t] : model.tensors_by_name) {
+        int il = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= (int) hparams.n_layer()) {
+            add(pl.other, t);
+            continue;
+        }
+        auto & l = pl.layers[il];
+        if (name.find("_exps") != std::string::npos) {
+            l.moe = true;
+            add(l.exps, t);
+            auto it = host.find(t);
+            if (it != host.end() && it->second->buffer) {
+                l.host_copy.insert(ggml_backend_buft_name(ggml_backend_buffer_get_type(it->second->buffer)));
+            }
+        } else {
+            add(l.rest, t);
+        }
+    }
+
+    std::string body = pl.body();
+    if (body == moe_trace_last) {
+        return;
+    }
+    moe_trace_last = std::move(body);
+    moe_trace_seq++;
+    moe_trace_ids.t_ms = moe_trace_now_ms();
+    moe_trace_write(llama_moe_trace_placement_line(moe_trace_ids, moe_trace_seq, reason, moe_trace_last));
+}
+
+void llama_context::moe_trace_report(int slot, int task) {
+    if (moe_trace_fd < 0) {
+        return;
+    }
+    static const char * phase[2] = { "prompt", "generation" };
+    for (int p = 0; p < 2; p++) {
+        auto & c = moe_trace_cur[p];
+        if (c.max_tokens() > 0) {
+            std::vector<int>                   il;
+            std::vector<uint64_t>              tok;
+            std::vector<uint32_t>              k;
+            std::vector<std::vector<uint64_t>> sel;
+            for (int l : moe_trace_layers) {
+                il.push_back(l);
+                tok.push_back(c.tokens[l]);
+                k.push_back(moe_trace_k[l] ? moe_trace_k[l] : model.hparams.n_expert_used(l));
+                sel.push_back(c.sel[l]);
+            }
+            moe_trace_ids.t_ms = moe_trace_now_ms();
+            moe_trace_write(llama_moe_trace_phase_line(moe_trace_ids, moe_trace_model.id, slot, task, phase[p],
+                moe_trace_pl[p], il, tok, k, sel));
+        }
+        c.clear();
+        moe_trace_pl[p].clear();
+    }
+}
+
+void llama_moe_trace_report(llama_context * ctx, int32_t slot, int32_t task) {
+    if (ctx) {
+        ctx->moe_trace_report(slot, task);
     }
 }
 

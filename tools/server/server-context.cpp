@@ -810,6 +810,8 @@ struct server_slot {
 
         // the MoE expert usage of the request (LLAMA_MOE_STATS=1 only, docs/DECISIONS.md 68)
         llama_moe_stats_report(ctx_tgt, string_format("slot %d, task %d", id, task ? task->id : -1).c_str());
+        // its raw counts to the trace file (LLAMA_MOE_TRACE=<file> only, docs/DECISIONS.md 70)
+        llama_moe_trace_report(ctx_tgt, id, task ? task->id : -1);
     }
 
     json to_json(bool only_metrics = false) const {

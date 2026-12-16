@@ -1647,6 +1647,9 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);
+        // the warmup's expert choices go to a line of their own (slot and task -1), not into the first request's
+        // (LLAMA_MOE_TRACE only, docs/DECISIONS.md 70)
+        llama_moe_trace_report(lctx, -1, -1);
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();

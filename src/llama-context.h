@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-stats.h"
+#include "llama-moe-trace.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -409,6 +410,10 @@ public:
     bool is_parked() const { return parked; }
     // logs the MoE expert usage since the last report and starts again (LLAMA_MOE_STATS, docs/DECISIONS.md 68)
     void moe_stats_report(const char * label);
+    // the MoE expert trace (LLAMA_MOE_TRACE=<file>, docs/DECISIONS.md 70): the counts of the request (one line per phase) and
+    // starts again; the placement line, written if it changed since the last one
+    void moe_trace_report(int slot, int task);
+    void moe_trace_placement(const char * reason);
     size_t park_drop_demoted();
     // llama_move_device: the model's GPU part to another GPU device of the process (parked first, back unparked there)
     bool move_device(ggml_backend_dev_t to);
@@ -463,6 +468,22 @@ private:
     ggml_backend_sched_eval_callback moe_stats_user_cb = nullptr;
     void *                           moe_stats_user_ud = nullptr;
     std::vector<int32_t>             moe_stats_buf;
+
+    // the MoE expert trace (LLAMA_MOE_TRACE=<file>, measuring only, docs/DECISIONS.md 70): its own counters (the same callback),
+    // the file (-1: off; off, nothing changes), the placement written last and the placements each phase ran under
+    void moe_trace_open(const char * path);
+    void moe_trace_close();
+    void moe_trace_write(const std::string & line);
+    int                         moe_trace_fd = -1;
+    llama_moe_counts            moe_trace_cur[2];
+    std::set<uint64_t>          moe_trace_pl[2];
+    std::vector<uint32_t>       moe_trace_k; // the experts per token of each layer, as the router's top-k had it
+    std::vector<int>            moe_trace_layers; // the layers with expert tensors
+    llama_moe_trace_model       moe_trace_model;
+    llama_moe_trace_ids         moe_trace_ids;
+    std::string                 moe_trace_last;
+    uint64_t                    moe_trace_seq   = 0;
+    uint64_t                    moe_trace_epoch = 0;
 
     // the runtime state against the fresh load (docs/DECISIONS.md 55): the context, the backends (streams, pool, CUDA graphs),
     // the GPU (amdgpu power profile and clocks, KFD queues and evictions) and the CPU, as key/value pairs. An idle snapshot

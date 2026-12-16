@@ -861,6 +861,10 @@ extern "C" {
     // layer selected each expert since the last report, apart for prompt processing and generation, with a summary (the share
     // of the most used 10/20/30% of the experts), and starts counting again; does nothing without LLAMA_MOE_STATS
     LLAMA_API void llama_moe_stats_report(struct llama_context * ctx, const char * label);
+    // MoE expert trace (LLAMA_MOE_TRACE=<file> at the context's creation, measuring only): writes the counts of every expert
+    // of every MoE layer since the last report to the trace file, one JSON line per phase (prompt, generation), with the
+    // slot and the task given, and starts counting again; does nothing without LLAMA_MOE_TRACE (format: src/llama-moe-trace.h)
+    LLAMA_API void llama_moe_trace_report(struct llama_context * ctx, int32_t slot, int32_t task);
     // the context's model has park copies (llama_model_params.park), so llama_park can free its device
     LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")
