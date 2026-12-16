@@ -61,6 +61,12 @@
 // llama_context
 //
 
+// the wall clock of the MoE expert trace lines (docs/DECISIONS.md 70)
+static int64_t moe_trace_now_ms() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -2661,6 +2667,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             moe_trace_placement(parked ? "parked" : "change");
         }
         moe_trace_pl[moe_stats_gen ? 1 : 0].insert(moe_trace_seq);
+        if (moe_stats_gen && moe_trace_win_size > 0) {
+            if (moe_trace_win.max_tokens() == 0) {
+                moe_trace_win_cur.t0_ms = moe_trace_now_ms();
+            }
+            moe_trace_win_cur.pl.insert(moe_trace_seq);
+        }
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2668,6 +2680,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    // a full generation window closes after its ubatch (the counts are on the host already: the callback read them, no sync
+    // more; docs/DECISIONS.md 70)
+    if (moe_trace_fd >= 0 && moe_stats_gen && moe_trace_win_size > 0) {
+        moe_trace_win_cur.t1_ms = moe_trace_now_ms();
+        if (moe_trace_win.max_tokens() >= (uint64_t) moe_trace_win_size) {
+            moe_trace_window_close();
+        }
     }
 
     park_watch_step(ubatch.n_tokens);
@@ -5809,8 +5830,10 @@ bool llama_context::moe_stats_cb(struct ggml_tensor * t, bool ask, void * user_d
             ctx->moe_stats_buf.resize((size_t) (n - 1) * row + (size_t) k);
             ggml_backend_tensor_get(t, ctx->moe_stats_buf.data(), 0, ctx->moe_stats_buf.size() * sizeof(int32_t));
             // the LLAMA_MOE_STATS counters and the trace's own (docs/DECISIONS.md 68, 70)
-            llama_moe_counts * cs[2] = { ctx->moe_stats_on ? &ctx->moe_stats_cur[p] : nullptr,
-                                         ctx->moe_trace_fd >= 0 ? &ctx->moe_trace_cur[p] : nullptr };
+            // and the open generation window of the trace (the same ids, no read more)
+            llama_moe_counts * cs[3] = { ctx->moe_stats_on ? &ctx->moe_stats_cur[p] : nullptr,
+                                         ctx->moe_trace_fd >= 0 ? &ctx->moe_trace_cur[p] : nullptr,
+                                         ctx->moe_trace_fd >= 0 && p == 1 && ctx->moe_trace_win_size > 0 ? &ctx->moe_trace_win : nullptr };
             for (auto * c : cs) {
                 if (!c || il >= (int) c->sel.size()) {
                     continue;
@@ -5885,6 +5908,11 @@ void llama_context::moe_trace_open(const char * path) {
         c.resize((int) hparams.n_layer(), (int) hparams.n_expert);
     }
     moe_trace_k.assign(hparams.n_layer(), 0);
+    // the generation windows (LLAMA_MOE_TRACE_WINDOW tokens, default 32; 0: no window lines)
+    if (const char * w = getenv("LLAMA_MOE_TRACE_WINDOW")) {
+        moe_trace_win_size = std::max(0, atoi(w));
+    }
+    moe_trace_win.resize((int) hparams.n_layer(), (int) hparams.n_expert);
     moe_trace_ids.ctx = ++moe_trace_ctx_n;
 #ifdef _WIN32
     moe_trace_ids.pid = (int64_t) _getpid();
@@ -5911,8 +5939,8 @@ void llama_context::moe_trace_open(const char * path) {
         }
     }
     LLAMA_LOG_INFO("%s: moe_trace: the router's expert choices of every request and phase and the expert placement go to the "
-        "trace file as JSON lines (model %s, %zu MoE layers, %u experts); the eval callback syncs after every MoE layer, the "
-        "speed is not the usual one\n", __func__, m.id.c_str(), moe_trace_layers.size(), hparams.n_expert);
+        "trace file as JSON lines (model %s, %zu MoE layers, %u experts, generation windows of %d tokens); the eval callback syncs after every MoE layer, the "
+        "speed is not the usual one\n", __func__, m.id.c_str(), moe_trace_layers.size(), hparams.n_expert, moe_trace_win_size);
 }
 
 void llama_context::moe_trace_close() {
@@ -5947,11 +5975,6 @@ void llama_context::moe_trace_write(const std::string & line) {
         p += n;
         left -= (size_t) n;
     }
-}
-
-static int64_t moe_trace_now_ms() {
-    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 void llama_context::moe_trace_placement(const char * reason) {
@@ -6036,6 +6059,20 @@ void llama_context::moe_trace_report(int slot, int task) {
     if (moe_trace_fd < 0) {
         return;
     }
+    // the generation windows first (the last one cut short), then the phase lines
+    if (moe_trace_win.max_tokens() > 0) {
+        moe_trace_window_close();
+    }
+    for (size_t w = 0; w < moe_trace_wins.size(); w++) {
+        const auto & win = moe_trace_wins[w];
+        std::vector<uint32_t> k;
+        for (int l : moe_trace_layers) {
+            k.push_back(moe_trace_k[l] ? moe_trace_k[l] : model.hparams.n_expert_used(l));
+        }
+        moe_trace_write(llama_moe_trace_window_line(moe_trace_ids, moe_trace_model.id, slot, task, (int) w, moe_trace_win_size,
+            win.t0_ms, win.t1_ms, win.pl, moe_trace_layers, win.tok, k, win.sel));
+    }
+    moe_trace_wins.clear();
     static const char * phase[2] = { "prompt", "generation" };
     for (int p = 0; p < 2; p++) {
         auto & c = moe_trace_cur[p];
@@ -6057,6 +6094,18 @@ void llama_context::moe_trace_report(int slot, int task) {
         c.clear();
         moe_trace_pl[p].clear();
     }
+}
+
+void llama_context::moe_trace_window_close() {
+    // the MoE layers only, as the phase lines
+    auto & win = moe_trace_win_cur;
+    for (int l : moe_trace_layers) {
+        win.tok.push_back(moe_trace_win.tokens[l]);
+        win.sel.push_back(moe_trace_win.sel[l]);
+    }
+    moe_trace_wins.push_back(std::move(win));
+    moe_trace_win_cur = moe_trace_window();
+    moe_trace_win.clear();
 }
 
 void llama_moe_trace_report(llama_context * ctx, int32_t slot, int32_t task) {

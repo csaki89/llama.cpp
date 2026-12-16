@@ -14,6 +14,10 @@
 //               "rest_on":..,"rest_buft":[..],"rest_bytes":..}, ..]}
 //   {"type":"phase","v":1,"t":..,"pid":..,"ctx":..,"model":"<id>","slot":..,"task":..,"phase":"prompt|generation",
 //    "tokens":<n>,"placements":[<seq>..],"layers":[<il>..],"layer_tokens":[..],"n_used":[..],"sel":[[<count per expert>..]..]}
+//   {"type":"window","v":1,"t":<ms, last ubatch>,"t0":<ms, first ubatch>,"pid":..,"ctx":..,"model":"<id>","slot":..,"task":..,
+//    "phase":"generation","window":<n from 0>,"size":<LLAMA_MOE_TRACE_WINDOW>,"tokens":<n>,"placements":[..],"layers":[..],
+//    "layer_tokens":[..],"n_used":[..],"sel":[[..]..]}  (the generation in windows of size tokens, the last one cut short;
+//    written before the phase lines of the request; per layer the windows add up to the generation phase line)
 // For every listed layer: sum(sel[i]) == layer_tokens[i] * n_used[i].
 
 #include <algorithm>
@@ -184,6 +188,31 @@ inline std::string llama_moe_trace_phase_line(const llama_moe_trace_ids & ids, c
     std::string r = "{\"type\":\"phase\",\"v\":1,\"t\":" + std::to_string(ids.t_ms) + ",\"pid\":" + std::to_string(ids.pid) +
         ",\"ctx\":" + std::to_string(ids.ctx) + ",\"model\":" + llama_moe_json_str(model_id) + ",\"slot\":" +
         std::to_string(slot) + ",\"task\":" + std::to_string(task) + ",\"phase\":" + llama_moe_json_str(phase) +
+        ",\"tokens\":" + std::to_string(tokens) + ",\"placements\":" +
+        llama_moe_json_nums(std::vector<uint64_t>(placements.begin(), placements.end())) + ",\"layers\":" +
+        llama_moe_json_nums(il) + ",\"layer_tokens\":" + llama_moe_json_nums(layer_tokens) + ",\"n_used\":" +
+        llama_moe_json_nums(n_used) + ",\"sel\":[";
+    for (size_t i = 0; i < sel.size(); i++) {
+        r += (i ? "," : "") + llama_moe_json_nums(sel[i]);
+    }
+    return r + "]}\n";
+}
+
+// a window of the generation of a request (LLAMA_MOE_TRACE_WINDOW tokens, the last one cut short at the end of the request):
+// "window" its number in the request from 0, "size" the window size set, "t0" and "t" (unix ms) the first and the last
+// generation ubatch of it, "tokens" the most of layer_tokens; the windows of a request add up to its generation phase line
+inline std::string llama_moe_trace_window_line(const llama_moe_trace_ids & ids, const std::string & model_id, int slot, int task,
+        int window, int size, int64_t t0_ms, int64_t t1_ms, const std::set<uint64_t> & placements, const std::vector<int> & il,
+        const std::vector<uint64_t> & layer_tokens, const std::vector<uint32_t> & n_used,
+        const std::vector<std::vector<uint64_t>> & sel) {
+    uint64_t tokens = 0;
+    for (uint64_t t : layer_tokens) {
+        tokens = std::max(tokens, t);
+    }
+    std::string r = "{\"type\":\"window\",\"v\":1,\"t\":" + std::to_string(t1_ms) + ",\"t0\":" + std::to_string(t0_ms) +
+        ",\"pid\":" + std::to_string(ids.pid) + ",\"ctx\":" + std::to_string(ids.ctx) + ",\"model\":" +
+        llama_moe_json_str(model_id) + ",\"slot\":" + std::to_string(slot) + ",\"task\":" + std::to_string(task) +
+        ",\"phase\":\"generation\",\"window\":" + std::to_string(window) + ",\"size\":" + std::to_string(size) +
         ",\"tokens\":" + std::to_string(tokens) + ",\"placements\":" +
         llama_moe_json_nums(std::vector<uint64_t>(placements.begin(), placements.end())) + ",\"layers\":" +
         llama_moe_json_nums(il) + ",\"layer_tokens\":" + llama_moe_json_nums(layer_tokens) + ",\"n_used\":" +

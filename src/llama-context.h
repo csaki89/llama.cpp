@@ -484,6 +484,19 @@ private:
     std::string                 moe_trace_last;
     uint64_t                    moe_trace_seq   = 0;
     uint64_t                    moe_trace_epoch = 0;
+    // the generation in windows of moe_trace_win_size tokens (LLAMA_MOE_TRACE_WINDOW, default 32, 0: none): the counters of the
+    // open window, and the closed ones of the request, written with the phase lines at the report
+    struct moe_trace_window {
+        int64_t t0_ms = 0, t1_ms = 0;
+        std::set<uint64_t> pl;
+        std::vector<uint64_t> tok;
+        std::vector<std::vector<uint64_t>> sel;
+    };
+    void moe_trace_window_close();
+    int                           moe_trace_win_size = 32;
+    llama_moe_counts              moe_trace_win;
+    moe_trace_window              moe_trace_win_cur;
+    std::vector<moe_trace_window> moe_trace_wins;
 
     // the runtime state against the fresh load (docs/DECISIONS.md 55): the context, the backends (streams, pool, CUDA graphs),
     // the GPU (amdgpu power profile and clocks, KFD queues and evictions) and the CPU, as key/value pairs. An idle snapshot

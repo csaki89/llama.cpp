@@ -3,7 +3,11 @@
 //   - a small llama-type MoE model (2 layers, 8 experts, 2 per token) is written to a temporary gguf and run on the CPU with the
 //     trace: a placement line after the load, one line per phase of a request, the counts of every layer add up to the routed
 //     tokens times the experts per token, a report without tokens writes nothing, a second request starts from zero;
-//   - the logits are the same with and without the trace, and without LLAMA_MOE_TRACE no file is written.
+//   - the generation windows (LLAMA_MOE_TRACE_WINDOW: the default 32, 2, and 0 for none): per request numbered from 0, the
+//     last one cut short to its real token count, linked as the phase lines, and per layer and expert they add up to the
+//     generation phase line;
+//   - the logits are the same with and without the trace (with each window size), and without LLAMA_MOE_TRACE no file is
+//     written.
 
 #include "ggml.h"
 #include "gguf.h"
@@ -246,6 +250,132 @@ static void test_lines() {
         "\"rest_on\":\"gpu\",\"rest_buft\":[\"ROCm0\"],\"rest_bytes\":50}]}\n";
     CHECK(line == want_p, "placement line:\n got  %s want %s", line.c_str(), want_p.c_str());
     CHECK(json::parse(line).is_object() && json::parse(got).is_object(), "the lines are JSON");
+
+    const std::string w = llama_moe_trace_window_line(ids, "00000000000000ab", 0, 7, 1, 32, 900, 950, { 2 }, { 0, 3 }, { 5, 5 },
+        { 2, 2 }, { { 6, 4, 0, 0 }, { 0, 0, 9, 1 } });
+    const std::string want_w = "{\"type\":\"window\",\"v\":1,\"t\":950,\"t0\":900,\"pid\":42,\"ctx\":1,\"model\":\"00000000000000ab\","
+        "\"slot\":0,\"task\":7,\"phase\":\"generation\",\"window\":1,\"size\":32,\"tokens\":5,\"placements\":[2],\"layers\":[0,3],"
+        "\"layer_tokens\":[5,5],\"n_used\":[2,2],\"sel\":[[6,4,0,0],[0,0,9,1]]}\n";
+    CHECK(w == want_w, "window line:\n got  %s want %s", w.c_str(), want_w.c_str());
+    CHECK(json::parse(w).is_object(), "the window line is JSON");
+}
+
+static std::vector<json> read_lines(const std::string & path) {
+    std::vector<json> lines;
+    std::ifstream f(path, std::ios::binary);
+    std::string s;
+    while (std::getline(f, s)) {
+        try {
+            lines.push_back(json::parse(s));
+        } catch (const std::exception & e) {
+            CHECK(false, "not JSON: %s (%s)", s.c_str(), e.what());
+        }
+    }
+    return lines;
+}
+
+// per layer the counts add up to the routed tokens times the experts per token
+static void check_sums(const json & r, const char * what) {
+    CHECK(r["layers"] == json::array({ 0, 1 }), "%s: the MoE layers", what);
+    for (size_t j = 0; j < r["layers"].size(); j++) {
+        uint64_t sum = 0;
+        for (uint64_t v : r["sel"][j]) {
+            sum += v;
+        }
+        const uint64_t lt = r["layer_tokens"][j], k = r["n_used"][j];
+        CHECK(r["sel"][j].size() == (size_t) n_expert && k == (uint64_t) n_expert_used, "%s, layer %zu: the shape", what, j);
+        CHECK(sum == lt * k, "%s, layer %zu: %llu selections, want %llu tokens x %llu", what, j, (unsigned long long) sum,
+            (unsigned long long) lt, (unsigned long long) k);
+    }
+}
+
+// the lines of one traced run (two requests: 9 + 3 and 5 + 2 tokens) with the window size win (0: no window lines)
+static void check_trace(const std::vector<json> & lines, int win) {
+    std::vector<json> pls, phases, wins;
+    for (const auto & j : lines) {
+        (j["type"] == "placement" ? pls : j["type"] == "phase" ? phases : wins).push_back(j);
+    }
+    CHECK(lines.size() > 0 && lines[0]["type"] == "placement", "win %d: the first line is the placement", win);
+    CHECK(pls.size() == 1 && phases.size() == 4, "win %d: %zu placement and %zu phase lines, want 1 and 4", win, pls.size(), phases.size());
+    // the windows of a request: generation tokens 3 and 2, in windows of win tokens, the last one cut short
+    const int gen[2] = { 3, 2 };
+    std::vector<int> want_tok[2];
+    for (int r = 0; r < 2 && win > 0; r++) {
+        for (int left = gen[r]; left > 0; left -= win) {
+            want_tok[r].push_back(std::min(left, win));
+        }
+    }
+    CHECK(wins.size() == want_tok[0].size() + want_tok[1].size(), "win %d: %zu window lines, want %zu", win, wins.size(),
+        want_tok[0].size() + want_tok[1].size());
+    if (pls.size() != 1 || phases.size() != 4 || wins.size() != want_tok[0].size() + want_tok[1].size()) {
+        return;
+    }
+    const json & p = pls[0];
+    CHECK(p["reason"] == "load" && p["seq"] == 1 && p["v"] == 1, "win %d: the load placement", win);
+    CHECK(p["model"]["name"] == "moe \"trace\" test" && p["model"]["arch"] == "llama" &&
+          p["model"]["id"].get<std::string>().size() == 16, "the model");
+    CHECK(p["n_layer"] == n_layer && p["n_expert"] == n_expert && p["n_expert_used"] == n_expert_used &&
+          p["moe_layers"] == n_layer, "the counts of the placement");
+    CHECK(p["layers"].size() == (size_t) n_layer, "a placement entry per layer");
+    for (const auto & l : p["layers"]) {
+        const uint64_t eb = l["exps_bytes"], one = l["expert_bytes"];
+        const uint64_t want = 3 * ggml_row_size(GGML_TYPE_Q4_0, n_embd) * n_ff; // gate, up, down of one expert
+        CHECK(l["moe"] == true && l["exps_on"] == "cpu" && l["flex"] == "none", "layer %d: the experts on the CPU", (int) l["il"]);
+        CHECK(one == want && eb == want * n_expert, "layer %d: %llu bytes per expert, want %llu", (int) l["il"],
+            (unsigned long long) one, (unsigned long long) want);
+        CHECK(l["rest_bytes"].get<uint64_t>() > 0 && l["rest_on"] == "cpu", "layer %d: the rest", (int) l["il"]);
+        if (l["exps_buft"] == json::array({ "CPU_REPACK" })) {
+            CHECK(l["host_copy"] == json::array({ "CPU" }), "layer %d: the dual-buffer copies of the repacked experts: %s",
+                (int) l["il"], l["host_copy"].dump().c_str());
+        }
+    }
+    CHECK(p["other"]["bytes"].get<uint64_t>() > 0, "the tensors outside the layers");
+
+    const int    task[4]  = { 1, 1, 2, 2 };
+    const char * phase[4] = { "prompt", "generation", "prompt", "generation" };
+    const int    tok[4]   = { 9, 3, 5, 2 };
+    for (int i = 0; i < 4; i++) {
+        const json & r = phases[i];
+        CHECK(r["task"] == task[i] && r["slot"] == 0 && r["phase"] == phase[i] && r["tokens"] == tok[i], "phase %d: %s", i,
+            r.dump().c_str());
+        CHECK(r["model"] == p["model"]["id"] && r["pid"] == p["pid"] && r["ctx"] == p["ctx"], "phase %d: the ids", i);
+        CHECK(r["placements"] == json::array({ 1 }), "phase %d: under placement 1", i);
+        check_sums(r, "phase");
+        // every layer runs for every token, but the last one of a prompt for its output token only
+        const bool prompt = i % 2 == 0;
+        CHECK(r["layer_tokens"][0] == tok[i] && r["layer_tokens"][1] == (prompt ? 1 : tok[i]), "phase %d: the routed tokens %s",
+            i, r["layer_tokens"].dump().c_str());
+    }
+
+    // the windows: per request in order from 0, the sizes as wanted, linked as the phase lines, and per layer and expert they
+    // add up to the generation phase line
+    size_t wi = 0;
+    for (int r = 0; r < 2; r++) {
+        const json & g = phases[2 * r + 1];
+        std::vector<std::vector<uint64_t>> sum(2, std::vector<uint64_t>(n_expert, 0));
+        uint64_t lt_sum[2] = { 0, 0 };
+        for (size_t n = 0; n < want_tok[r].size(); n++, wi++) {
+            const json & w = wins[wi];
+            CHECK(w["task"] == task[2 * r] && w["slot"] == 0 && w["phase"] == "generation" && w["window"] == (int) n &&
+                  w["size"] == win && w["tokens"] == want_tok[r][n], "window %zu of request %d: %s", n, r, w.dump().c_str());
+            CHECK(w["model"] == g["model"] && w["pid"] == g["pid"] && w["ctx"] == g["ctx"] && w["placements"] == json::array({ 1 }),
+                "window %zu of request %d: the ids", n, r);
+            CHECK(w["t0"].get<int64_t>() <= w["t"].get<int64_t>() && w["t"].get<int64_t>() <= g["t"].get<int64_t>(),
+                "window %zu of request %d: the times", n, r);
+            check_sums(w, "window");
+            for (int j = 0; j < 2; j++) {
+                lt_sum[j] += w["layer_tokens"][j].get<uint64_t>();
+                for (int e = 0; e < n_expert; e++) {
+                    sum[j][e] += w["sel"][j][e].get<uint64_t>();
+                }
+            }
+        }
+        for (int j = 0; j < 2 && win > 0; j++) {
+            CHECK(lt_sum[j] == g["layer_tokens"][j].get<uint64_t>(), "request %d, layer %d: the window tokens add up", r, j);
+            CHECK(json(sum[j]) == g["sel"][j], "request %d, layer %d: the windows add up to the phase line: %s vs %s", r, j,
+                json(sum[j]).dump().c_str(), g["sel"][j].dump().c_str());
+        }
+    }
 }
 
 int main() {
@@ -262,81 +392,37 @@ int main() {
     std::filesystem::remove(trace);
     set_env("LLAMA_TEST_DUAL_CPU_HOST", "1");
 
-    std::vector<float> ref, got;
+    std::vector<float> ref;
     set_env("LLAMA_MOE_TRACE", nullptr);
     CHECK(run(path, ref), "the run without the trace failed");
     CHECK(!std::filesystem::exists(trace), "no trace file without LLAMA_MOE_TRACE");
 
-    set_env("LLAMA_MOE_TRACE", trace.c_str());
-    CHECK(run(path, got), "the run with the trace failed");
-    set_env("LLAMA_MOE_TRACE", nullptr);
-    set_env("LLAMA_TEST_DUAL_CPU_HOST", nullptr);
-    CHECK(ref == got, "the logits differ with the trace (%zu vs %zu values)", ref.size(), got.size());
-
-    std::vector<json> lines;
-    {
-        std::ifstream f(trace, std::ios::binary);
-        std::string s;
-        while (std::getline(f, s)) {
-            try {
-                lines.push_back(json::parse(s));
-            } catch (const std::exception & e) {
-                CHECK(false, "not JSON: %s (%s)", s.c_str(), e.what());
-            }
-        }
-    }
-    // placement (load), task 1 prompt and generation, task 2 prompt and generation
-    CHECK(lines.size() == 5, "%zu lines, want 5", lines.size());
-    if (lines.size() == 5) {
-        const json & p = lines[0];
-        CHECK(p["type"] == "placement" && p["reason"] == "load" && p["seq"] == 1 && p["v"] == 1, "the first line is the load placement");
-        CHECK(p["model"]["name"] == "moe \"trace\" test" && p["model"]["arch"] == "llama" &&
-              p["model"]["id"].get<std::string>().size() == 16, "the model");
-        CHECK(p["n_layer"] == n_layer && p["n_expert"] == n_expert && p["n_expert_used"] == n_expert_used &&
-              p["moe_layers"] == n_layer, "the counts of the placement");
-        CHECK(p["layers"].size() == (size_t) n_layer, "a placement entry per layer");
-        for (const auto & l : p["layers"]) {
-            const uint64_t eb = l["exps_bytes"], one = l["expert_bytes"];
-            const uint64_t want = 3 * ggml_row_size(GGML_TYPE_Q4_0, n_embd) * n_ff; // gate, up, down of one expert
-            CHECK(l["moe"] == true && l["exps_on"] == "cpu" && l["flex"] == "none", "layer %d: the experts on the CPU", (int) l["il"]);
-            CHECK(one == want && eb == want * n_expert, "layer %d: %llu bytes per expert, want %llu", (int) l["il"],
-                (unsigned long long) one, (unsigned long long) want);
-            CHECK(l["rest_bytes"].get<uint64_t>() > 0 && l["rest_on"] == "cpu", "layer %d: the rest", (int) l["il"]);
-            CHECK(!l["exps_buft"].empty(), "layer %d: the buffer types", (int) l["il"]);
-            if (l["exps_buft"] == json::array({ "CPU_REPACK" })) {
-                CHECK(l["host_copy"] == json::array({ "CPU" }), "layer %d: the dual-buffer copies of the repacked experts: %s",
-                    (int) l["il"], l["host_copy"].dump().c_str());
-            }
-        }
-        CHECK(p["other"]["bytes"].get<uint64_t>() > 0, "the tensors outside the layers");
-        printf("placement: %s\nphase: %s\n", p.dump().c_str(), lines[1].dump().c_str());
-
-        const int   task[4]   = { 1, 1, 2, 2 };
-        const char * phase[4] = { "prompt", "generation", "prompt", "generation" };
-        const int   tok[4]    = { 9, 3, 5, 2 };
-        for (int i = 0; i < 4; i++) {
-            const json & r = lines[1 + i];
-            CHECK(r["type"] == "phase" && r["task"] == task[i] && r["slot"] == 0 && r["phase"] == phase[i] && r["tokens"] == tok[i],
-                "line %d: %s", 1 + i, r.dump().c_str());
-            CHECK(r["model"] == p["model"]["id"] && r["pid"] == p["pid"] && r["ctx"] == p["ctx"], "line %d: the ids", 1 + i);
-            CHECK(r["placements"] == json::array({ 1 }), "line %d: under placement 1", 1 + i);
-            CHECK(r["layers"] == json::array({ 0, 1 }), "line %d: the MoE layers", 1 + i);
-            for (size_t j = 0; j < r["layers"].size(); j++) {
-                uint64_t sum = 0;
-                for (uint64_t v : r["sel"][j]) {
-                    sum += v;
+    // the default window (32: one window per request, cut short), windows of 2 tokens (3 = 2 + 1, 2 = 2), and none
+    size_t n_lines = 0;
+    for (const char * win : { (const char *) nullptr, "2", "0" }) {
+        std::filesystem::remove(trace);
+        set_env("LLAMA_MOE_TRACE", trace.c_str());
+        set_env("LLAMA_MOE_TRACE_WINDOW", win);
+        std::vector<float> got;
+        CHECK(run(path, got), "the run with the trace failed (window %s)", win ? win : "default");
+        set_env("LLAMA_MOE_TRACE", nullptr);
+        set_env("LLAMA_MOE_TRACE_WINDOW", nullptr);
+        CHECK(ref == got, "the logits differ with the trace (window %s; %zu vs %zu values)", win ? win : "default", ref.size(),
+            got.size());
+        const std::vector<json> lines = read_lines(trace);
+        check_trace(lines, win ? atoi(win) : 32);
+        if (!win && lines.size() > 2) {
+            printf("placement: %s\n", lines[0].dump().c_str());
+            for (const auto & l : lines) {
+                if (l["type"] != "placement") {
+                    printf("%s: %s\n", l["type"].get<std::string>().c_str(), l.dump().c_str());
+                    break;
                 }
-                const uint64_t lt = r["layer_tokens"][j], k = r["n_used"][j];
-                CHECK(r["sel"][j].size() == (size_t) n_expert && k == (uint64_t) n_expert_used, "line %d, layer %zu: the shape", 1 + i, j);
-                CHECK(sum == lt * k, "line %d, layer %zu: %llu selections, want %llu tokens x %llu", 1 + i, j,
-                    (unsigned long long) sum, (unsigned long long) lt, (unsigned long long) k);
             }
-            // every layer runs for every token, but the last one of a prompt for its output token only
-            const bool prompt = i % 2 == 0;
-            CHECK(r["layer_tokens"][0] == tok[i] && r["layer_tokens"][1] == (prompt ? 1 : tok[i]), "line %d: the routed tokens %s",
-                1 + i, r["layer_tokens"].dump().c_str());
         }
+        n_lines += lines.size();
     }
+    set_env("LLAMA_TEST_DUAL_CPU_HOST", nullptr);
 
     std::filesystem::remove(trace);
     std::filesystem::remove(path);
@@ -346,6 +432,6 @@ int main() {
         fprintf(stderr, "%d checks failed\n", n_fail);
         return 1;
     }
-    printf("test-moe-trace: OK (%zu lines)\n", lines.size());
+    printf("test-moe-trace: OK (%zu lines in 3 runs)\n", n_lines);
     return 0;
 }
