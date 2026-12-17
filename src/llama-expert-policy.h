@@ -101,6 +101,87 @@ inline std::vector<int> allocate(const std::vector<std::vector<double>> & vals, 
     return k;
 }
 
+// the experts of a layer in keep order: the cached ones from the best to the worst, then the others from the best; a
+// layer with k slots keeps the first k (a shrink drops the worst cached ones, a growth adds the best others: no other change,
+// the content follows the counters by the swaps)
+inline std::vector<int> keep_order(const std::vector<double> & c, const std::vector<bool> & cached) {
+    std::vector<int> in, out;
+    for (size_t e = 0; e < c.size(); ++e) {
+        (cached[e] ? in : out).push_back((int) e);
+    }
+    auto best = [&](int a, int b) { return c[a] > c[b] || (c[a] == c[b] && a < b); };
+    std::sort(in.begin(), in.end(), best);
+    std::sort(out.begin(), out.end(), best);
+    in.insert(in.end(), out.begin(), out.end());
+    return in;
+}
+
+// a resize from the slot counts `cur` toward `target` bytes, the layers' values in keep order (vals[il][i]: the counter of
+// the i-th expert to keep), bytes(il, k) the layer's device bytes:
+//   - above the target: the worst kept slots go (by counter per byte), at least `min_drop` from a layer that shrinks (fewer
+//     layers to reallocate), until within the target;
+//   - below: the best next slots come while they fit;
+// a layer only shrinks or only grows: its other experts stay.
+inline std::vector<int> adjust(const std::vector<std::vector<double>> & vals, const std::vector<size_t> & expert_bytes,
+        const std::function<size_t(int il, int k)> & bytes, std::vector<int> cur, size_t target, int min_drop = 1) {
+    const int n = (int) vals.size();
+    size_t used = 0;
+    for (int il = 0; il < n; ++il) {
+        used += bytes(il, cur[il]);
+    }
+    if (used > target) {
+        struct cand { double v; int il; };
+        auto worse = [](const cand & a, const cand & b) { return a.v > b.v || (a.v == b.v && a.il < b.il); };
+        std::priority_queue<cand, std::vector<cand>, decltype(worse)> pq(worse);
+        for (int il = 0; il < n; ++il) {
+            if (cur[il] > 0) {
+                pq.push({ vals[il][cur[il] - 1] / (double) std::max<size_t>(1, expert_bytes[il]), il });
+            }
+        }
+        while (used > target && !pq.empty()) {
+            const int il = pq.top().il;
+            pq.pop();
+            // a layer that shrinks drops min_drop slots (or all it has), the worst ones
+            const int to = std::max(0, cur[il] - std::max(1, min_drop));
+            used -= bytes(il, cur[il]) - bytes(il, to);
+            cur[il] = to;
+            if (cur[il] > 0) {
+                pq.push({ vals[il][cur[il] - 1] / (double) std::max<size_t>(1, expert_bytes[il]), il });
+            }
+        }
+        return cur;
+    }
+    // growth: the allocation from the current counts
+    std::vector<int> k = cur;
+    struct cand { double v; int k; int il; };
+    auto worse = [](const cand & a, const cand & b) {
+        if (a.v != b.v) { return a.v < b.v; }
+        if (a.k != b.k) { return a.k > b.k; }
+        return a.il > b.il;
+    };
+    std::priority_queue<cand, std::vector<cand>, decltype(worse)> pq(worse);
+    auto push = [&](int il) {
+        if (k[il] < (int) vals[il].size()) {
+            pq.push({ vals[il][k[il]] / (double) std::max<size_t>(1, expert_bytes[il]), k[il], il });
+        }
+    };
+    for (int il = 0; il < n; ++il) {
+        push(il);
+    }
+    while (!pq.empty()) {
+        const cand c = pq.top();
+        pq.pop();
+        const size_t add = bytes(c.il, k[c.il] + 1) - bytes(c.il, k[c.il]);
+        if (used + add > target) {
+            continue;
+        }
+        used += add;
+        k[c.il]++;
+        push(c.il);
+    }
+    return k;
+}
+
 // statistics file (text): "llama-expert-stats 1", "windows W layers L experts E", then "L <il> <counter> ..." per layer
 inline std::string stats_write(uint64_t windows, int n_layer, int n_expert, const std::map<int, std::vector<double>> & layers) {
     std::string r = "llama-expert-stats 1\nwindows " + std::to_string(windows) + " layers " + std::to_string(n_layer) +

@@ -869,6 +869,9 @@ extern "C" {
     // by the device cache, the swaps (count, bytes) and the timed CPU and device time of the layer since the last report,
     // with a summary line, and starts again; does nothing without the cache (docs/DECISIONS.md 72)
     LLAMA_API void llama_expert_cache_report(struct llama_context * ctx, int32_t slot, int32_t task);
+    // Resize the expert cache now to at most `bytes` of device memory (the banks are reallocated; the zone rule sizes it again
+    // at its next step); returns the bytes now, 0 without the cache
+    LLAMA_API size_t llama_expert_cache_resize(struct llama_context * ctx, size_t bytes);
     // the context's model has park copies (llama_model_params.park), so llama_park can free its device
     LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")

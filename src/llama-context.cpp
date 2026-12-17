@@ -1163,8 +1163,9 @@ int llama_context::zones_put_back() {
             shortfall += zones_headroom - real;
             zones_headroom = real;
         }
+        // the K/V of the batch about to run (a request's prompt) first: the cache does not take what it needs right after
         const size_t before = ecache->bytes();
-        const size_t after  = ecache_fit(zones_headroom, "the budget allows");
+        const size_t after  = zones_headroom - zones_ecache_keep > 0 ? ecache_fit(zones_headroom - zones_ecache_keep, "the budget allows") : before;
         if (after != before) {
             zones_headroom -= (int64_t) after - (int64_t) before;
             n += after > before ? 1 : 0;
@@ -1352,6 +1353,13 @@ void llama_context::zones_step(uint32_t n_tokens) {
         } else if (zones_at_start && n_min < size) {
             LLAMA_LOG_INFO("%s: zones: the KV keeps %u cells (%u needed): %s\n", __func__, size, n_min, why.c_str());
         }
+    }
+
+    // the K/V growth this batch needs (the expert cache leaves it free when it grows)
+    zones_ecache_keep = 0;
+    if (ecache && used + n_tokens > kv->get_size() && kv->get_size() < kv->dyn_max_size()) {
+        const uint32_t n = kv->dyn_round(used + n_tokens);
+        zones_ecache_keep = (int64_t) ((n - kv->get_size())*kv->cell_bytes(true) + kv->resize_peak(n));
     }
 
     // put the flex steps back, in reverse order, while the budget allows (weights, a whole layer also its K/V at the current size);
@@ -1659,13 +1667,23 @@ size_t llama_context::ecache_fit(int64_t room, const char * why) {
         return 0;
     }
     const size_t cur = ecache->bytes();
-    if (room > 0 && (size_t) room < ecache->min_step()) {
-        return cur; // not one more expert
+    const size_t max = ecache->max_bytes();
+    if (room > 0 && (cur >= max || (size_t) room < ecache->min_step())) {
+        return cur; // full, or not one more expert
     }
-    const int64_t target = std::max<int64_t>(0, (int64_t) cur + room);
-    if (room > 0 && cur >= ecache->max_bytes()) {
-        return cur;
+    // hysteresis (docs/DECISIONS.md 73): a growth leaves a step free (the K/V takes it first) and comes only with a step or more
+    // on top (or to fill the cache); a shrink frees at least a step. A small change reallocates nothing, and the room a shrink
+    // makes is not taken back by the next growth
+    const int64_t step = (int64_t) ecache->step();
+    if (room > 0) {
+        const bool fills = cur + (size_t) room >= max;
+        if (!fills && room < 2*step) {
+            return cur;
+        }
+        room = fills ? room : room - step;
     }
+    const int64_t target = room >= 0 ? (int64_t) cur + room :
+        std::max<int64_t>(0, (int64_t) cur - std::max<int64_t>(-room, step));
     // the banks change: nothing may still read them
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
@@ -1692,6 +1710,23 @@ void llama_context::ecache_static_step() {
         real = env ? (int64_t) atoll(env) * 1024 * 1024 - (int64_t) ecache->bytes() : (int64_t) ecache->max_bytes();
     }
     ecache_fit(real, "the free device memory");
+}
+
+size_t llama_context::ecache_resize(size_t bytes) {
+    if (!ecache || ecache->released()) {
+        return 0;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    const size_t cur = ecache->bytes();
+    const size_t now = ecache->resize(bytes, "requested");
+    if (now != cur) {
+        gf_res_prev_active = nullptr;
+        moe_trace_placement("cache");
+    }
+    ecache_static_done = true; // the request stands until the zone rule or an unpark sizes it again
+    return now;
 }
 
 void llama_context::ecache_report(int slot, int task) {
@@ -2854,6 +2889,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const int n_ot = ggml_backend_sched_get_overlap_times(sched.get(), &ot);
         if (ecache_timed) {
             ggml_backend_sched_set_overlap(sched.get(), true, false);
+            ecache->set_graph_info(ggml_backend_sched_get_n_splits(sched.get()), n_ot);
             for (int i = 0; i < n_ot; ++i) {
                 const char * name = ot[i].cpu_node ? ggml_get_name(ot[i].cpu_node) : "";
                 const char * dash = strrchr(name, '-');
@@ -3943,7 +3979,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
 
     // the mixed MoE layers of the expert cache: two sides of the expert part, the lookups and the count (docs/DECISIONS.md 72)
     if (model.hparams.n_expert > 0 && llama_expert_cache_params::enabled()) {
-        res += model.hparams.n_layer()*(4*model.hparams.n_expert_used_max() + 64);
+        res += model.hparams.n_layer()*(6*model.hparams.n_expert_used_max() + 96);
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -6310,6 +6346,10 @@ void llama_context::moe_trace_window_close() {
 
 void llama_expert_cache_report(llama_context * ctx, int32_t slot, int32_t task) {
     ctx->ecache_report(slot, task);
+}
+
+size_t llama_expert_cache_resize(llama_context * ctx, size_t bytes) {
+    return ctx->ecache_resize(bytes);
 }
 
 void llama_moe_trace_report(llama_context * ctx, int32_t slot, int32_t task) {

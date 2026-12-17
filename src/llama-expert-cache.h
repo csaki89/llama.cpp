@@ -26,6 +26,7 @@ struct llama_expert_cache_params {
     int         save_s    = 300;   // LLAMA_EXPERT_CACHE_SAVE_S: save at most this often while generating (0 = only park/exit)
     uint32_t    timing    = 8;     // LLAMA_EXPERT_CACHE_TIMING: one token of every N windows timed per layer (0 = never)
     size_t      max_bytes = 0;     // LLAMA_EXPERT_CACHE_MAX_MIB: upper limit of the device cache (0 = none)
+    size_t      step_bytes = (size_t) 256 << 20; // LLAMA_EXPERT_CACHE_STEP_MIB: a resize grows only by this much or more, a shrink frees at least this much
     int         log_every = 1;     // LLAMA_EXPERT_CACHE_LOG: a window line every N windows (0 = none)
 
     static llama_expert_cache_params from_env();
@@ -85,6 +86,7 @@ public:
     size_t max_bytes() const;
     size_t table_bytes() const;
     size_t min_step() const;
+    size_t step() const; // the hysteresis of the resizes (LLAMA_EXPERT_CACHE_STEP_MIB)
     ggml_backend_dev_t device() const;
 
     // resize to at most `target` bytes of banks (the best experts by the counters); the caller synchronized the device;
@@ -104,6 +106,7 @@ public:
     // the scheduler's timing request for the next graph (one token per timed window), and the times it measured
     bool want_timing() const;
     void add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us);
+    void set_graph_info(int n_splits, int n_pairs);
 
     // the experts of a host weight (or of its host copy) that are in the cache, from expert e up to last, copied to dst
     // on the device (the op offload of a prompt); returns the number copied from e on, 0 if e is not cached

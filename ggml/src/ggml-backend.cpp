@@ -1340,6 +1340,7 @@ struct ggml_backend_sched {
     // ggml_backend_sched_set_overlap / ggml_backend_sched_split_before
     bool overlap;
     bool overlap_timed;
+    bool h2d_pending[GGML_SCHED_MAX_BACKENDS]; // overlap: async uploads from host memory not waited for yet
     std::unordered_set<const struct ggml_tensor *> * split_before;
     std::vector<struct ggml_backend_sched_overlap_time> * overlap_times;
 
@@ -2223,6 +2224,16 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
+    // overlap (a mixed MoE layer's CPU sum into the device): an upload ordered on the device stream, no wait for the device
+    // work queued before it; the host memory it reads is not written again before the next wait for that device
+    if (sched->overlap && split_backend->iface.set_tensor_async != NULL && input->buffer && ggml_backend_buffer_is_host(input->buffer) &&
+        input->view_src == NULL && ggml_is_contiguous(input) && input_cpy->buffer && !ggml_backend_buffer_is_host(input_cpy->buffer) &&
+        !ggml_backend_sched_is_host_weight(input)) {
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        sched->h2d_pending[split_backend_id] = true;
+        return;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
@@ -2266,6 +2277,42 @@ static void ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, struct gg
     for (int input_id = 0; input_id < split->n_inputs; input_id++) {
         if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
             ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+        }
+    }
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+        }
+    }
+}
+
+// overlap: the inputs of a CPU split, the ones from a device read back together (one wait per device instead of one per
+// input), the rest as usual; the uploads from host memory still pending are waited for first (the CPU may write it again)
+static void ggml_backend_sched_copy_inputs_cpu(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split) {
+    bool wait[GGML_SCHED_MAX_BACKENDS] = { false };
+    for (int b = 0; b < sched->n_backends; b++) {
+        wait[b] = sched->h2d_pending[b];
+        sched->h2d_pending[b] = false;
+    }
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        struct ggml_tensor * input = split->inputs[input_id];
+        if (ggml_backend_sched_is_host_weight(input)) {
+            continue;
+        }
+        ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+        const int id = ggml_backend_sched_backend_id(sched, input_backend);
+        struct ggml_tensor * input_cpy = tensor_copy(input, split->backend_id, sched->cur_copy);
+        if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && id >= 0 && id != split->backend_id && input_backend->iface.get_tensor_async &&
+            input->buffer && !ggml_backend_buffer_is_host(input->buffer) && input_cpy->buffer && ggml_backend_buffer_is_host(input_cpy->buffer)) {
+            ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
+            wait[id] = true;
+            continue;
+        }
+        ggml_backend_sched_copy_input(sched, split, input);
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (wait[b]) {
+            ggml_backend_synchronize(sched->backends[b]);
         }
     }
     for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2353,7 +2400,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
             const int64_t o0 = ggml_time_us();
-            ggml_backend_sched_copy_inputs(sched, split);
+            ggml_backend_sched_copy_inputs_cpu(sched, split);
             const int64_t o1 = ggml_time_us();
             ot.copy_us = o1 - o0;
             ggml_backend_sched_copy_inputs(sched, next);
@@ -2438,6 +2485,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         const int64_t tc0 = timing ? ggml_time_us() : 0;
+        if (split_backend_id == sched->n_backends - 1) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (sched->h2d_pending[b]) {
+                    ggml_backend_synchronize(sched->backends[b]);
+                    sched->h2d_pending[b] = false;
+                }
+            }
+        }
         ggml_backend_sched_copy_inputs(sched, split);
 
         const int64_t tc1 = timing ? ggml_time_us() : 0;

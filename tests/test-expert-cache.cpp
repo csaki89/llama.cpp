@@ -6,7 +6,9 @@
 //     part and all of its experts, with swaps every window; its logits are within a tolerance of the old path's (the cache
 //     off, the same placement). On the CPU playing the device (LLAMA_EXPERT_CACHE_TEST_DEVICE=cpu: both sides one after the
 //     other) and, if the build has a GPU, on the GPU (the two sides overlapped, one token per window timed);
-//   - the statistics are saved at exit (LLAMA_EXPERT_CACHE_DIR) and the next load reads them.
+//   - the statistics are saved at exit (LLAMA_EXPERT_CACHE_DIR) and the next load reads them;
+//   - the banks reallocated between requests (shrink and growth, llama_expert_cache_resize), then single-token and 16-token
+//     ubatches on the mixed path: the logits as without the cache (nothing reads the freed banks).
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -122,6 +124,26 @@ static void test_policy() {
         k = llama_ec::allocate(v2, eb2, bytes2, 1150);
         CHECK(k[0] == 1 && k[1] == 1, "allocate, mixed sizes: %d %d", k[0], k[1]);
     }
+    // a resize from the current counts: a shrink drops the worst kept slots until within the target (several from a layer,
+    // at least min_drop at a time), a growth adds the best others; the keep order: the cached ones first
+    {
+        auto bytes = [](int, int k) { return (size_t) (k*100); };
+        std::vector<size_t> eb = { 100, 100 };
+        std::vector<std::vector<double>> v = { { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 }, { 19, 18, 17, 16, 15, 14, 13, 12, 11, 10 } };
+        auto k = llama_ec::adjust(v, eb, bytes, { 10, 10 }, 1000);
+        CHECK(k[0] == 0 && k[1] == 10, "adjust, shrink: the worst go first: %d %d", k[0], k[1]);
+        k = llama_ec::adjust(v, eb, bytes, { 10, 10 }, 1500, 4);
+        CHECK(k[0] + k[1] <= 15 && k[0] % 4 == 2 && k[1] == 10, "adjust, shrink by 4: %d %d", k[0], k[1]);
+        k = llama_ec::adjust(v, eb, bytes, { 2, 3 }, 1000);
+        CHECK(k[0] == 2 && k[1] == 8, "adjust, growth from the current counts: %d %d", k[0], k[1]);
+        k = llama_ec::adjust(v, eb, bytes, { 2, 3 }, 500);
+        CHECK(k[0] == 2 && k[1] == 3, "adjust: at the target nothing changes: %d %d", k[0], k[1]);
+        std::vector<double> c = { 5, 1, 9, 3 };
+        std::vector<bool> cached = { 0, 1, 0, 1 };
+        auto o = llama_ec::keep_order(c, cached);
+        CHECK(o == std::vector<int>({ 3, 1, 2, 0 }), "keep order: the cached first: %d %d %d %d", o[0], o[1], o[2], o[3]);
+    }
+
     // statistics file: the round trip, and what does not fit
     {
         std::map<int, std::vector<double>> st = { { 0, { 1.5, 0, 2e-7 } }, { 2, { 3, 4, 5 } } };
@@ -319,7 +341,9 @@ static bool run(const std::string & path, bool gpu, std::vector<float> & logits,
     llama_context * ctx = llama_init_from_model(model, cp);
     bool ok = ctx != nullptr;
     if (dyn) {
-        ok = ok && run_request(ctx, 300, 12, 0, logits);
+        // a short request fills the cache, the long prompt after it needs room for its K/V
+        ok = ok && run_request(ctx, 9, 4, 0, logits);
+        ok = ok && run_request(ctx, 300, 12, 13, logits);
         llama_free(ctx);
         llama_model_free(model);
         return ok;
@@ -331,6 +355,45 @@ static bool run(const std::string & path, bool gpu, std::vector<float> & logits,
     ok = ok && run_request(ctx, 5, 9, 21, logits);
     if (ok) {
         llama_expert_cache_report(ctx, 0, 2);
+    }
+    llama_free(ctx);
+    llama_model_free(model);
+    return ok;
+}
+
+// requests with the cache resized between them (down, up, down, up), each a 16-token prompt (a mixed-path ubatch of several
+// tokens) and single tokens
+static bool run_resizes(const std::string & path, bool gpu, std::vector<float> & logits, bool exps_gpu = false) {
+    llama_model_params mp = llama_model_default_params();
+    static const llama_model_tensor_buft_override ovr[] = {
+        { "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    mp.n_gpu_layers          = gpu ? 99 : 0;
+    mp.tensor_buft_overrides = gpu && !exps_gpu ? ovr : nullptr;
+    mp.use_extra_bufts       = true;
+    mp.dual_buffer           = true;
+    mp.load_mode             = LLAMA_LOAD_MODE_NONE;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    if (!model) {
+        return false;
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx      = 256;
+    cp.n_batch    = 64;
+    cp.n_ubatch   = 64;
+    cp.n_threads  = 2;
+    cp.op_offload = false;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    bool ok = ctx != nullptr;
+    const size_t sizes[] = { 0, 70u << 10, 4u << 20, 150u << 10, 4u << 20, 0 }; // 0 first: as loaded
+    int pos = 0;
+    for (size_t i = 0; ok && i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        if (i > 0) {
+            llama_expert_cache_resize(ctx, sizes[i]);
+        }
+        ok = run_request(ctx, 16, 4, pos, logits);
+        pos += 20;
     }
     llama_free(ctx);
     llama_model_free(model);
@@ -396,7 +459,8 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         if (gpu && strcmp(mib, "4") == 0) {
             const double dd = max_diff(ref_dev, got);
             printf("%s, every expert cached against the old path with the experts on the GPU: %.3g\n", where, dd);
-            CHECK(dd <= 1e-3*scale, "%s: every expert cached is the GPU's own result (%.3g)", where, dd);
+            // the device side runs one expert per row (no duplicate id per token): another kernel of the GPU than the old path's
+            CHECK(dd <= tol, "%s: every expert cached is within the GPU's own difference (%.3g)", where, dd);
         }
         CHECK(log_text.find("expert cache: 2 of 2 MoE layers") != std::string::npos, "%s, %s MiB: both layers cached", where, mib);
         CHECK(log_text.find("runs the old way") == std::string::npos, "%s, %s MiB: no layer runs the old way", where, mib);
@@ -419,10 +483,34 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         }
     }
 
+    // the banks reallocated between requests, then computed on (single tokens and 16-token ubatches)
+    {
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+        std::vector<float> ref_rs, got_rs;
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        CHECK(run_resizes(path, gpu, ref_rs), "%s: the requests without the cache", where);
+        std::vector<float> ref_rs_dev;
+        double tol_rs = tol;
+        if (gpu) {
+            CHECK(run_resizes(path, gpu, ref_rs_dev, true), "%s: the requests with the experts on the GPU", where);
+            tol_rs = 1.25*max_diff(ref_rs, ref_rs_dev) + 1e-3*scale;
+        }
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+        log_text.clear();
+        CHECK(run_resizes(path, gpu, got_rs), "%s: the requests with the cache resized between them", where);
+        const int n_down = count_of(log_text, "requested: ");
+        const double d = max_diff(ref_rs, got_rs);
+        printf("%s, the cache resized between requests (%d resizes): max |logit difference| %.3g (tolerance %.3g)\n", where, n_down, d, tol_rs);
+        CHECK(d <= tol_rs, "%s, resized between requests: the logits differ by %.3g > %.3g", where, d, tol_rs);
+        CHECK(n_down >= 4, "%s: the resizes between the requests (%d)", where, n_down);
+        CHECK(log_text.find("MiB copied on the device") != std::string::npos, "%s: the resize lines", where);
+    }
+
     // a filled cache gives room to the KV (dynamic, a fixed budget of 1 MiB): the experts it keeps are copied on the device
     if (gpu) {
         set_env("LLAMA_ZONES_HEADROOM_MIB", "1");
         set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_STEP_MIB", "0.01"); // a partial shrink (the default step would free the whole small cache)
         std::vector<float> ref_dyn, ref_dyn_dev, got_dyn;
         set_env("LLAMA_EXPERT_CACHE", "0");
         CHECK(run(path, gpu, ref_dyn, false, true), "%s: the dynamic KV run without the cache", where);
@@ -436,6 +524,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         CHECK(d <= tol_dyn, "%s, dynamic KV: the logits differ by %.3g > %.3g", where, d, tol_dyn);
         CHECK(log_text.find("the KV or another allocation needs room") != std::string::npos, "%s, dynamic KV: the cache shrank", where);
         set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_STEP_MIB", nullptr);
     }
 
     // the statistics: saved at exit, read by the next load
@@ -487,6 +576,7 @@ int main() {
         return 1;
     }
 
+    set_env("LLAMA_EXPERT_CACHE_GRAN_KIB", "4"); // the 2 MiB device unit is larger than this model's experts
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
 

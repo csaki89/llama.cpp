@@ -2420,9 +2420,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     auto experts_sum = [&](ggml_tensor * x,
             ggml_tensor * wu, ggml_tensor * wg, ggml_tensor * wgu, ggml_tensor * wd,
             ggml_tensor * bu, ggml_tensor * bg, ggml_tensor * bgu, ggml_tensor * bd,
-            ggml_tensor * ids_mm, ggml_tensor * ids_b, ggml_tensor * mm_slots, ggml_tensor * w_moe, const char * pfx) -> ggml_tensor * {
+            ggml_tensor * ids_mm, ggml_tensor * ids_b, ggml_tensor * mm_slots, ggml_tensor * w_moe, const char * pfx,
+            bool flat = false) -> ggml_tensor * {
         auto cbn = [&](ggml_tensor * t, const char * n) {
             cb(t, (std::string(pfx) + n).c_str(), il);
+        };
+        // flat (the device side of the mixed path): every (token, position) pair a row of its own with one expert, so no
+        // token reads a slot twice (the uncached selections share a slot; a duplicate id per token is undefined for the
+        // CUDA/HIP MMQ, [TAG_MUL_MAT_ID_DUPLICATE_ID]); the result back to [n_out, n_expert_used, n_tokens]
+        auto mm_id = [&](ggml_tensor * w, ggml_tensor * x, ggml_tensor * w_s) -> ggml_tensor * {
+            if (!flat) {
+                return build_lora_mm_id(w, x, ids_mm, w_s, mm_slots);
+            }
+            const int64_t n_used = ids_mm->ne[0];
+            if (x->ne[1] != n_used) {
+                x = ggml_repeat_4d(ctx0, x, x->ne[0], n_used, n_tokens, 1);
+            } else if (!ggml_is_contiguous(x)) {
+                x = ggml_cont(ctx0, x);
+            }
+            x = ggml_reshape_3d(ctx0, x, x->ne[0], 1, n_used*n_tokens);
+            ggml_tensor * ids1 = ggml_reshape_2d(ctx0, ids_mm, 1, n_used*n_tokens);
+            ggml_tensor * r = build_lora_mm_id(w, x, ids1, w_s, nullptr);
+            return ggml_reshape_3d(ctx0, r, r->ne[0], n_used, n_tokens);
         };
         ggml_tensor * h = x;
 
@@ -2438,7 +2457,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (wgu) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(wgu, h, ids_mm, up_exps_s, mm_slots); // [n_ff*2, n_expert_used, n_tokens]
+            ggml_tensor * gate_up = mm_id(wgu, h, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
             cbn(gate_up, "gate_up");
 
             if (up_exps_s) {
@@ -2457,7 +2476,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cbn(up, "up");
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(wu, h, ids_mm, up_exps_s, mm_slots); // [n_ff, n_expert_used, n_tokens]
+            up = mm_id(wu, h, up_exps_s); // [n_ff, n_expert_used, n_tokens]
             cbn(up, "up");
 
             if (up_exps_s) {
@@ -2470,7 +2489,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (wg) {
-                h = build_lora_mm_id(wg, h, ids_mm, gate_exps_s, mm_slots); // [n_ff, n_expert_used, n_tokens]
+                h = mm_id(wg, h, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
                 cbn(h, "gate");
             } else {
                 h = up;
@@ -2583,7 +2602,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 h = amax_src1.res;
             }
 
-            experts = build_lora_mm_id(wd, h, ids_mm, down_exps_s, mm_slots); // [n_embd, n_expert_used, n_tokens]
+            experts = mm_id(wd, h, down_exps_s); // [n_embd, n_expert_used, n_tokens]
             //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
             cbn(experts, "down");
 
@@ -2719,7 +2738,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * out_dev = experts_sum(cur,
                 pick(ec->bank, up_exps), pick(ec->bank, gate_exps), pick(ec->bank, gate_up_exps), pick(ec->bank, down_exps),
                 pick(ec->dev, up_exps_b), pick(ec->dev, gate_exps_b), pick(ec->dev, gate_up_exps_b), pick(ec->dev, down_exps_b),
-                ids_dev, ids, nullptr, w_dev, "ffn_moe_dev_");
+                ids_dev, ids, nullptr, w_dev, "ffn_moe_dev_", true);
             ggml_build_forward_expand(gf, out_dev);
             set_backend(n_dev0, ec->backend);
 

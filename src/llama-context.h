@@ -333,6 +333,7 @@ private:
     bool   ecache_below_max() const;         // the cache could take more device memory
     void   ecache_static_step();             // without the zones' budget: the cache follows the free device memory
     bool   ecache_static_done = false;
+    int64_t zones_ecache_keep = 0;           // the K/V growth of the batch about to run, kept from the cache's growth
     int    ecache_overlap_warned = 0;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -426,6 +427,7 @@ public:
     // starts again; the placement line, written if it changed since the last one
     void moe_trace_report(int slot, int task);
     void ecache_report(int slot, int task);
+    size_t ecache_resize(size_t bytes);
     void moe_trace_placement(const char * reason);
     size_t park_drop_demoted();
     // llama_move_device: the model's GPU part to another GPU device of the process (parked first, back unparked there)
