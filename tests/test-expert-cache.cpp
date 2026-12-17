@@ -1,0 +1,519 @@
+// dual-buffer fork, the expert cache (docs/DECISIONS.md 72):
+//   - the policy (src/llama-expert-policy.h): the decaying counters, the swap limit and margin, the split of a device budget
+//     among the layers (a growth adds the best experts, a shrink drops the worst, the layers evenly without statistics), the
+//     statistics file round trip and its checks;
+//   - the mixed path: a small llama-type MoE model (experts in host memory, dual-buffer copies) runs with a cache of none,
+//     part and all of its experts, with swaps every window; its logits are within a tolerance of the old path's (the cache
+//     off, the same placement). On the CPU playing the device (LLAMA_EXPERT_CACHE_TEST_DEVICE=cpu: both sides one after the
+//     other) and, if the build has a GPU, on the GPU (the two sides overlapped, one token per window timed);
+//   - the statistics are saved at exit (LLAMA_EXPERT_CACHE_DIR) and the next load reads them.
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+#include "llama.h"
+#include "../src/llama-expert-policy.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static int n_fail = 0;
+
+#define CHECK(cond, ...)                                         \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+            fprintf(stderr, __VA_ARGS__);                        \
+            fprintf(stderr, "\n");                               \
+            n_fail++;                                            \
+        }                                                        \
+    } while (0)
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+//
+// the policy
+//
+
+static void test_policy() {
+    // decay: c = c*d + window, the window cleared
+    {
+        std::vector<double> c = { 4, 0, 1 };
+        std::vector<uint32_t> w = { 0, 2, 1 };
+        llama_ec::decay_add(c, w, 0.5f);
+        CHECK(c[0] == 2 && c[1] == 2 && c[2] == 1.5, "decay: %g %g %g", c[0], c[1], c[2]);
+        CHECK(w[0] == 0 && w[1] == 0 && w[2] == 0, "decay: the window is cleared");
+        llama_ec::decay_add(c, w, 0.5f);
+        CHECK(c[0] == 1 && c[1] == 1 && c[2] == 0.75, "decay, an empty window: %g %g %g", c[0], c[1], c[2]);
+        llama_ec::decay_add(c, w, 1.0f);
+        CHECK(c[0] == 1, "decay 1: no forgetting");
+    }
+    // swaps: the best not cached against the worst cached, at most max_swaps, a margin of one selection
+    {
+        //                         0  1  2  3  4  5
+        std::vector<double> c   = { 9, 1, 5, 0, 7, 3 };
+        std::vector<bool> cached = { 1, 1, 0, 1, 0, 0 };
+        auto s = llama_ec::choose_swaps(c, cached, 2);
+        CHECK(s.size() == 2, "swaps: %zu", s.size());
+        CHECK(s.size() == 2 && s[0].first == 3 && s[0].second == 4, "swaps: the first is 3 -> 4");
+        CHECK(s.size() == 2 && s[1].first == 1 && s[1].second == 2, "swaps: the second is 1 -> 2");
+        CHECK(llama_ec::choose_swaps(c, cached, 1).size() == 1, "swaps: the limit");
+        CHECK(llama_ec::choose_swaps(c, cached, 0).empty(), "swaps: none with limit 0");
+        std::vector<double> tie = { 2, 2.5, 0, 0 };
+        std::vector<bool> tc = { 1, 0, 0, 0 };
+        CHECK(llama_ec::choose_swaps(tie, tc, 4).empty(), "swaps: less than one selection more is no swap");
+        std::vector<double> ok = { 2, 3, 0, 0 };
+        CHECK(llama_ec::choose_swaps(ok, tc, 4).size() == 1, "swaps: one selection more is a swap");
+        // nothing to swap when every expert is cached
+        std::vector<bool> all = { 1, 1, 1, 1, 1, 1 };
+        CHECK(llama_ec::choose_swaps(c, all, 4).empty(), "swaps: all cached");
+    }
+    // rank: the counter, then the cached ones, then the lower id
+    {
+        std::vector<double> c = { 1, 3, 1, 1 };
+        std::vector<bool> cached = { 0, 0, 1, 0 };
+        auto r = llama_ec::rank(c, cached);
+        CHECK(r == std::vector<int>({ 1, 2, 0, 3 }), "rank: %d %d %d %d", r[0], r[1], r[2], r[3]);
+    }
+    // allocation: the budget, the best experts first, even without statistics, a shrink keeps the best
+    {
+        auto bytes = [](int, int k) { return (size_t) (k > 0 ? k*100 + 10 : 0); };
+        std::vector<size_t> eb = { 100, 100, 100 };
+        std::vector<std::vector<double>> zero = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+        auto k = llama_ec::allocate(zero, eb, bytes, 650);
+        CHECK(k[0] == 2 && k[1] == 2 && k[2] == 2, "allocate, no statistics: even: %d %d %d", k[0], k[1], k[2]);
+        size_t used = bytes(0, k[0]) + bytes(1, k[1]) + bytes(2, k[2]);
+        CHECK(used <= 650, "allocate: within the budget (%zu)", used);
+        // layer 1 is hot: its experts first
+        std::vector<std::vector<double>> hot = { { 3, 1, 0, 0 }, { 9, 8, 7, 6 }, { 2, 0, 0, 0 } };
+        k = llama_ec::allocate(hot, eb, bytes, 650);
+        CHECK(k[1] == 4 && k[0] == 1 && k[2] == 1, "allocate, hot layer: %d %d %d", k[0], k[1], k[2]);
+        // growth: everything; shrink to nothing
+        k = llama_ec::allocate(hot, eb, bytes, 100000);
+        CHECK(k[0] == 4 && k[1] == 4 && k[2] == 4, "allocate, all: %d %d %d", k[0], k[1], k[2]);
+        k = llama_ec::allocate(hot, eb, bytes, 0);
+        CHECK(k[0] == 0 && k[1] == 0 && k[2] == 0, "allocate, none: %d %d %d", k[0], k[1], k[2]);
+        // a shrink takes the worst: from the budget for 6 slots down to 3, the three best stay
+        k = llama_ec::allocate(hot, eb, bytes, 330);
+        CHECK(k[1] == 3 && k[0] == 0 && k[2] == 0, "allocate, shrink: %d %d %d", k[0], k[1], k[2]);
+        // a layer whose next slot does not fit leaves room for a smaller one
+        std::vector<size_t> eb2 = { 1000, 100 };
+        auto bytes2 = [&](int il, int kk) { return (size_t) (kk*eb2[il]); };
+        std::vector<std::vector<double>> v2 = { { 100, 100 }, { 1, 1 } };
+        k = llama_ec::allocate(v2, eb2, bytes2, 1150);
+        CHECK(k[0] == 1 && k[1] == 1, "allocate, mixed sizes: %d %d", k[0], k[1]);
+    }
+    // statistics file: the round trip, and what does not fit
+    {
+        std::map<int, std::vector<double>> st = { { 0, { 1.5, 0, 2e-7 } }, { 2, { 3, 4, 5 } } };
+        const std::string text = llama_ec::stats_write(17, 3, 3, st);
+        uint64_t w = 0;
+        std::map<int, std::vector<double>> back;
+        CHECK(llama_ec::stats_read(text, 3, 3, w, back), "stats: read back");
+        CHECK(w == 17 && back.size() == 2, "stats: windows %llu, layers %zu", (unsigned long long) w, back.size());
+        CHECK(back.count(0) && std::fabs(back[0][0] - 1.5) < 1e-9 && std::fabs(back[0][2] - 2e-7) < 1e-12, "stats: values");
+        CHECK(back.count(2) && back[2][2] == 5, "stats: layer 2");
+        CHECK(!llama_ec::stats_read(text, 4, 3, w, back), "stats: another layer count");
+        CHECK(!llama_ec::stats_read(text, 3, 4, w, back), "stats: another expert count");
+        CHECK(!llama_ec::stats_read("nonsense", 3, 3, w, back), "stats: not a statistics file");
+        CHECK(!llama_ec::stats_read("llama-expert-stats 1\nwindows 1 layers 3 experts 3\nL 0 1 -2 3\n", 3, 3, w, back), "stats: negative");
+        CHECK(!llama_ec::stats_read("llama-expert-stats 1\nwindows 1 layers 3 experts 3\nL 5 1 2 3\n", 3, 3, w, back), "stats: layer out of range");
+        CHECK(!llama_ec::stats_read("llama-expert-stats 1\nwindows 1 layers 3 experts 3\nL 0 1 2\n", 3, 3, w, back), "stats: short line");
+    }
+}
+
+//
+// the mixed path on a small model
+//
+
+static const int n_embd = 128, n_ff = 128, n_head = 4, n_layer = 2, n_vocab = 64, n_expert = 8, n_expert_used = 2;
+
+static float test_val(uint32_t & s) {
+    s = s * 1664525u + 1013904223u;
+    return ((float) ((s >> 8) & 0xffff) / 65535.0f - 0.5f) * 0.5f;
+}
+
+static bool write_model(const std::string & path) {
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "llama");
+    gguf_set_val_str(g, "general.name", "expert cache test");
+    gguf_set_val_u32(g, "llama.context_length", 256);
+    gguf_set_val_u32(g, "llama.embedding_length", n_embd);
+    gguf_set_val_u32(g, "llama.feed_forward_length", n_ff);
+    gguf_set_val_u32(g, "llama.block_count", n_layer);
+    gguf_set_val_u32(g, "llama.attention.head_count", n_head);
+    gguf_set_val_u32(g, "llama.attention.head_count_kv", n_head);
+    gguf_set_val_u32(g, "llama.expert_count", n_expert);
+    gguf_set_val_u32(g, "llama.expert_used_count", n_expert_used);
+    gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(g, "tokenizer.ggml.model", "test");
+    std::vector<std::string> toks(n_vocab);
+    std::vector<const char *> tok_ptrs(n_vocab);
+    std::vector<float> scores(n_vocab, 0.0f);
+    for (int i = 0; i < n_vocab; ++i) {
+        toks[i]     = "tok_" + std::to_string(i);
+        tok_ptrs[i] = toks[i].c_str();
+    }
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+
+    struct spec {
+        std::string name;
+        ggml_type   type;
+        int64_t     ne0, ne1, ne2;
+    };
+    std::vector<spec> specs = {
+        { "token_embd.weight",  GGML_TYPE_Q8_0, n_embd, n_vocab, 1 },
+        { "output_norm.weight", GGML_TYPE_F32,  n_embd, 1,       1 },
+        { "output.weight",      GGML_TYPE_Q8_0, n_embd, n_vocab, 1 },
+    };
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        specs.push_back({ p + "attn_norm.weight",     GGML_TYPE_F32,  n_embd, 1,      1 });
+        specs.push_back({ p + "attn_q.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+        specs.push_back({ p + "attn_k.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+        specs.push_back({ p + "attn_v.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+        specs.push_back({ p + "attn_output.weight",   GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+        specs.push_back({ p + "ffn_norm.weight",      GGML_TYPE_F32,  n_embd, 1,      1 });
+        specs.push_back({ p + "ffn_gate_inp.weight",  GGML_TYPE_F32,  n_embd, n_expert, 1 });
+        specs.push_back({ p + "ffn_gate_exps.weight", GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert });
+        specs.push_back({ p + "ffn_up_exps.weight",   GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert });
+        specs.push_back({ p + "ffn_down_exps.weight", GGML_TYPE_Q4_0, n_ff,   n_embd, n_expert });
+    }
+
+    size_t mem = ggml_tensor_overhead() * (specs.size() + 4);
+    for (const auto & s : specs) {
+        mem += ggml_row_size(s.type, s.ne0) * s.ne1 * s.ne2 + 64;
+    }
+    ggml_init_params ip = { mem, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    uint32_t seed = 11;
+    for (const auto & s : specs) {
+        ggml_tensor * t = s.ne2 > 1 ? ggml_new_tensor_3d(ctx, s.type, s.ne0, s.ne1, s.ne2) :
+                          s.ne1 > 1 ? ggml_new_tensor_2d(ctx, s.type, s.ne0, s.ne1) : ggml_new_tensor_1d(ctx, s.type, s.ne0);
+        ggml_set_name(t, s.name.c_str());
+        std::vector<float> f(s.ne0 * s.ne1 * s.ne2);
+        for (auto & v : f) {
+            v = test_val(seed);
+        }
+        if (s.name.find("norm") != std::string::npos) {
+            for (auto & v : f) {
+                v += 1.0f;
+            }
+        }
+        if (s.type == GGML_TYPE_F32) {
+            memcpy(t->data, f.data(), f.size() * sizeof(float));
+        } else {
+            ggml_quantize_chunk(s.type, f.data(), t->data, 0, s.ne1 * s.ne2, s.ne0, nullptr);
+        }
+        gguf_add_tensor(g, t);
+    }
+    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok;
+}
+
+// the log lines of the library, to check what the cache did
+static std::mutex log_mutex;
+static std::string log_text;
+
+static void log_cb(ggml_log_level level, const char * text, void *) {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    log_text += text;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+static int count_of(const std::string & s, const std::string & what) {
+    int n = 0;
+    for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + 1)) {
+        n++;
+    }
+    return n;
+}
+
+// a prompt of n_prompt tokens, then n_gen single-token decodes; the logits of the prompt's last token and of every decode
+static bool run_request(llama_context * ctx, int n_prompt, int n_gen, int pos0, std::vector<float> & out) {
+    llama_batch b = llama_batch_init(n_prompt, 0, 1);
+    for (int i = 0; i < n_prompt; i++) {
+        b.token[i]     = (i * 7 + 3 + pos0) % n_vocab;
+        b.pos[i]       = pos0 + i;
+        b.n_seq_id[i]  = 1;
+        b.seq_id[i][0] = 0;
+        b.logits[i]    = i == n_prompt - 1;
+    }
+    b.n_tokens = n_prompt;
+    bool ok = llama_decode(ctx, b) == 0;
+    const float * l = ok ? llama_get_logits_ith(ctx, -1) : nullptr;
+    if (l) {
+        out.insert(out.end(), l, l + n_vocab);
+    }
+    for (int i = 0; ok && i < n_gen; i++) {
+        b.n_tokens     = 1;
+        b.token[0]     = (i * 5 + 1) % n_vocab;
+        b.pos[0]       = pos0 + n_prompt + i;
+        b.n_seq_id[0]  = 1;
+        b.seq_id[0][0] = 0;
+        b.logits[0]    = true;
+        ok = llama_decode(ctx, b) == 0;
+        l = ok ? llama_get_logits_ith(ctx, -1) : nullptr;
+        if (l) {
+            out.insert(out.end(), l, l + n_vocab);
+        }
+    }
+    llama_batch_free(b);
+    return ok;
+}
+
+// the model with its experts in host memory (dual-buffer copies) and the rest on the GPU (gpu) or the CPU; two requests;
+// exps_gpu: the old placement with every expert on the GPU too (the reference of the device's own numbers)
+// dyn: a dynamic KV (256 cells growing to 1024) and a long prompt: the KV growth takes room from a filled cache
+static bool run(const std::string & path, bool gpu, std::vector<float> & logits, bool exps_gpu = false, bool dyn = false) {
+    llama_model_params mp = llama_model_default_params();
+    static const llama_model_tensor_buft_override ovr[] = {
+        { "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    mp.n_gpu_layers          = gpu ? 99 : 0;
+    mp.tensor_buft_overrides = gpu && !exps_gpu ? ovr : nullptr;
+    mp.use_extra_bufts       = true;
+    mp.dual_buffer           = true;
+    mp.load_mode             = LLAMA_LOAD_MODE_NONE;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    if (!model) {
+        return false;
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx      = 128;
+    cp.n_batch    = 64;
+    cp.n_ubatch   = 64;
+    cp.n_threads  = 2;
+    cp.op_offload = false; // the prompt on the CPU too: the comparison is about the generation
+    if (dyn) {
+        cp.n_ctx           = 1024;
+        cp.n_ctx_init      = 256;
+        cp.n_batch         = 512;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; // the dynamic KV needs a V cache that is not transposed
+    }
+    llama_context * ctx = llama_init_from_model(model, cp);
+    bool ok = ctx != nullptr;
+    if (dyn) {
+        ok = ok && run_request(ctx, 300, 12, 0, logits);
+        llama_free(ctx);
+        llama_model_free(model);
+        return ok;
+    }
+    ok = ok && run_request(ctx, 9, 12, 0, logits);
+    if (ok) {
+        llama_expert_cache_report(ctx, 0, 1);
+    }
+    ok = ok && run_request(ctx, 5, 9, 21, logits);
+    if (ok) {
+        llama_expert_cache_report(ctx, 0, 2);
+    }
+    llama_free(ctx);
+    llama_model_free(model);
+    return ok;
+}
+
+static double max_abs(const std::vector<float> & v) {
+    double m = 0;
+    for (float x : v) {
+        m = std::max(m, (double) std::fabs(x));
+    }
+    return m;
+}
+
+static double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    double m = a.size() == b.size() ? 0 : INFINITY;
+    for (size_t i = 0; i < a.size() && i < b.size(); i++) {
+        m = std::max(m, (double) std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+static void test_mixed(const std::string & path, const std::string & dir, bool gpu) {
+    const char * where = gpu ? "GPU" : "CPU as the device";
+    set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", gpu ? nullptr : "cpu");
+    set_env("LLAMA_EXPERT_CACHE_WINDOW", "2");
+    set_env("LLAMA_EXPERT_CACHE_SWAPS", "1");
+    set_env("LLAMA_EXPERT_CACHE_DECAY", "0.5");
+    set_env("LLAMA_EXPERT_CACHE_TIMING", "1");
+    set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
+
+    // the old path: the cache off, the same placement
+    std::vector<float> ref;
+    set_env("LLAMA_EXPERT_CACHE", "0");
+    log_text.clear();
+    CHECK(run(path, gpu, ref), "%s: the run without the cache", where);
+    CHECK(log_text.find("expert cache: off") != std::string::npos, "%s: the cache is off", where);
+    // on a GPU the experts' own numbers: the old path with every expert on the GPU; the mixed path lies between the two
+    std::vector<float> ref_dev;
+    double d_dev = 0;
+    if (gpu) {
+        CHECK(run(path, gpu, ref_dev, true), "%s: the run with the experts on the GPU", where);
+        d_dev = max_diff(ref, ref_dev);
+        printf("%s: the old path, experts on the GPU against the CPU: max |logit difference| %.3g\n", where, d_dev);
+    }
+    set_env("LLAMA_EXPERT_CACHE", nullptr);
+    const double scale = std::max(1.0, max_abs(ref));
+    // the device side of the CPU computes from the original format, the CPU side from the repacked one: the dot products
+    // are the same integers, the sums in another order. A GPU computes in its own way: the bound is its own difference from
+    // the CPU (and every expert cached gives the GPU's own numbers)
+    const double tol = gpu ? 1.25*d_dev + 1e-3*scale : 1e-3*scale;
+
+    // an expert is 3 x 9216 bytes: a few slots, about half, every expert; and a cache with no slot (the CPU side only)
+    const char * sizes[] = { "0.000001", "0.07", "0.2", "4" };
+    for (const char * mib : sizes) {
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", mib);
+        std::vector<float> got;
+        log_text.clear();
+        CHECK(run(path, gpu, got), "%s, %s MiB: the run with the cache", where, mib);
+        const double d = max_diff(ref, got);
+        printf("%s, cache %s MiB: max |logit difference| %.3g (scale %.3g, tolerance %.3g)\n", where, mib, d, scale, tol);
+        CHECK(d <= tol, "%s, %s MiB: the logits differ by %.3g > %.3g", where, mib, d, tol);
+        if (gpu && strcmp(mib, "4") == 0) {
+            const double dd = max_diff(ref_dev, got);
+            printf("%s, every expert cached against the old path with the experts on the GPU: %.3g\n", where, dd);
+            CHECK(dd <= 1e-3*scale, "%s: every expert cached is the GPU's own result (%.3g)", where, dd);
+        }
+        CHECK(log_text.find("expert cache: 2 of 2 MoE layers") != std::string::npos, "%s, %s MiB: both layers cached", where, mib);
+        CHECK(log_text.find("runs the old way") == std::string::npos, "%s, %s MiB: no layer runs the old way", where, mib);
+        const bool part = strcmp(mib, "0.07") == 0 || strcmp(mib, "0.2") == 0;
+        const bool none = strcmp(mib, "0.000001") == 0;
+        if (part) {
+            // the window lines, and swaps queued (window 2, one swap per layer and window)
+            CHECK(count_of(log_text, "expert cache: window ") >= 5, "%s, %s MiB: the window lines", where, mib);
+            CHECK(log_text.find(" swaps (0.0 MiB)") == std::string::npos || count_of(log_text, " 0 swaps") < count_of(log_text, "expert cache: window "),
+                "%s, %s MiB: some window has swaps", where, mib);
+        }
+        if (!none) {
+            CHECK(log_text.find("resize: expert cache:") != std::string::npos || log_text.find("expert cache: the free device memory") != std::string::npos,
+                "%s, %s MiB: the cache was sized", where, mib);
+        }
+        CHECK(count_of(log_text, "summary:") >= 2, "%s, %s MiB: a report per request", where, mib);
+        if (gpu && !none) {
+            CHECK(log_text.find("did not overlap") == std::string::npos, "%s, %s MiB: the two sides overlapped", where, mib);
+            CHECK(log_text.find("per token: CPU") != std::string::npos, "%s, %s MiB: the timed tokens per layer", where, mib);
+        }
+    }
+
+    // a filled cache gives room to the KV (dynamic, a fixed budget of 1 MiB): the experts it keeps are copied on the device
+    if (gpu) {
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "1");
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+        std::vector<float> ref_dyn, ref_dyn_dev, got_dyn;
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        CHECK(run(path, gpu, ref_dyn, false, true), "%s: the dynamic KV run without the cache", where);
+        CHECK(run(path, gpu, ref_dyn_dev, true, true), "%s: the dynamic KV run with the experts on the GPU", where);
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+        const double tol_dyn = 1.25*max_diff(ref_dyn, ref_dyn_dev) + 1e-3*scale;
+        log_text.clear();
+        CHECK(run(path, gpu, got_dyn, false, true), "%s: the dynamic KV run with the cache", where);
+        const double d = max_diff(ref_dyn, got_dyn);
+        printf("%s, dynamic KV, the cache shrinks for it: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_dyn);
+        CHECK(d <= tol_dyn, "%s, dynamic KV: the logits differ by %.3g > %.3g", where, d, tol_dyn);
+        CHECK(log_text.find("the KV or another allocation needs room") != std::string::npos, "%s, dynamic KV: the cache shrank", where);
+        set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
+    }
+
+    // the statistics: saved at exit, read by the next load
+    set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
+    set_env("LLAMA_EXPERT_CACHE_DIR", dir.c_str());
+    std::vector<float> got;
+    log_text.clear();
+    CHECK(run(path, gpu, got), "%s: the run with statistics", where);
+    CHECK(log_text.find("statistics saved (exit)") != std::string::npos, "%s: saved at exit", where);
+    std::string file;
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        if (e.path().extension() == ".expert-stats") {
+            file = e.path().string();
+        }
+    }
+    CHECK(!file.empty(), "%s: the statistics file", where);
+    if (!file.empty()) {
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream ss;
+        ss << in.rdbuf();
+        uint64_t w = 0;
+        std::map<int, std::vector<double>> st;
+        CHECK(llama_ec::stats_read(ss.str(), n_layer, n_expert, w, st), "%s: the statistics file reads back", where);
+        const int n_win = count_of(log_text, "expert cache: window ");
+        CHECK((int) w == n_win && st.size() == (size_t) n_layer, "%s: %llu windows saved, %d logged, %zu layers", where,
+            (unsigned long long) w, n_win, st.size());
+    }
+    log_text.clear();
+    got.clear();
+    CHECK(run(path, gpu, got), "%s: the run that loads the statistics", where);
+    CHECK(log_text.find("(loaded, ") != std::string::npos, "%s: the statistics loaded", where);
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", nullptr);
+}
+
+int main() {
+    test_policy();
+
+    const auto tmp  = std::filesystem::temp_directory_path();
+    const std::string path = (tmp / "test-expert-cache.gguf").string();
+    const std::string dir  = (tmp / "test-expert-cache-stats").string();
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    if (!write_model(path)) {
+        fprintf(stderr, "cannot write %s\n", path.c_str());
+        return 1;
+    }
+
+    llama_log_set(log_cb, nullptr);
+    llama_backend_init();
+
+    // the CPU playing the device: the host copies of the dual buffer in the CPU buffer
+    set_env("LLAMA_TEST_DUAL_CPU_HOST", "1");
+    test_mixed(path, dir, false);
+    set_env("LLAMA_TEST_DUAL_CPU_HOST", nullptr);
+
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        const auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    if (has_gpu) {
+        test_mixed(path, dir, true);
+    } else {
+        printf("no GPU in this build: the GPU part is skipped\n");
+    }
+
+    llama_backend_free();
+    std::filesystem::remove(path);
+    std::filesystem::remove_all(dir);
+
+    if (n_fail > 0) {
+        fprintf(stderr, "%d checks failed\n", n_fail);
+        return 1;
+    }
+    printf("test-expert-cache: OK\n");
+    return 0;
+}

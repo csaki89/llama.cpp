@@ -865,6 +865,10 @@ extern "C" {
     // of every MoE layer since the last report to the trace file, one JSON line per phase (prompt, generation), with the
     // slot and the task given, and starts counting again; does nothing without LLAMA_MOE_TRACE (format: src/llama-moe-trace.h)
     LLAMA_API void llama_moe_trace_report(struct llama_context * ctx, int32_t slot, int32_t task);
+    // Expert cache (MoE models, on unless LLAMA_EXPERT_CACHE=0): logs per layer the share of the router's selections served
+    // by the device cache, the swaps (count, bytes) and the timed CPU and device time of the layer since the last report,
+    // with a summary line, and starts again; does nothing without the cache (docs/DECISIONS.md 72)
+    LLAMA_API void llama_expert_cache_report(struct llama_context * ctx, int32_t slot, int32_t task);
     // the context's model has park copies (llama_model_params.park), so llama_park can free its device
     LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")

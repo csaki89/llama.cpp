@@ -119,6 +119,7 @@ struct llama_moe_trace_layer {
     llama_moe_trace_where rest; // the other tensors of the layer (attention, norms, router, shared experts)
     std::set<std::string> host_copy; // the buffer types of the original-format host copies of the expert tensors (op offload)
     std::string flex = "none"; // "layer": the whole layer moves; "exps": its experts move apart; "none"
+    std::vector<int> cache;    // the experts in the device cache (with the expert cache only, docs/DECISIONS.md 72)
 };
 
 struct llama_moe_trace_placement {
@@ -127,6 +128,8 @@ struct llama_moe_trace_placement {
     llama_moe_trace_where other; // the tensors outside the layers (embeddings, output)
     std::vector<llama_moe_trace_layer> layers;
     bool parked = false;
+    bool cache_on = false;     // the expert cache: its bytes and slots, and per MoE layer its experts
+    uint64_t cache_bytes = 0;
 
     // the part that tells a change (not the time, the sequence or the reason)
     std::string body() const {
@@ -140,7 +143,15 @@ struct llama_moe_trace_placement {
             ",\"bytes\":" + std::to_string(model.bytes) + "},\"n_layer\":" + std::to_string(n_layer) +
             ",\"n_expert\":" + std::to_string(n_expert) + ",\"n_expert_used\":" + std::to_string(n_expert_used) +
             ",\"moe_layers\":" + std::to_string(n_moe) + ",\"other\":{\"bytes\":" + std::to_string(other.bytes) +
-            ",\"on\":\"" + other.on() + "\",\"buft\":" + other.bufts() + "},\"layers\":[";
+            ",\"on\":\"" + other.on() + "\",\"buft\":" + other.bufts() + "}";
+        if (cache_on) {
+            size_t slots = 0;
+            for (const auto & l : layers) {
+                slots += l.cache.size();
+            }
+            r += ",\"expert_cache\":{\"bytes\":" + std::to_string(cache_bytes) + ",\"slots\":" + std::to_string(slots) + "}";
+        }
+        r += ",\"layers\":[";
         for (size_t i = 0; i < layers.size(); i++) {
             const auto & l = layers[i];
             r += i ? "," : "";
@@ -152,6 +163,9 @@ struct llama_moe_trace_placement {
                     ",\"flex\":" + llama_moe_json_str(l.flex) + ",\"n_expert\":" + std::to_string(l.n_expert) +
                     ",\"expert_bytes\":" + std::to_string(l.n_expert ? l.exps.bytes / l.n_expert : 0) +
                     ",\"exps_bytes\":" + std::to_string(l.exps.bytes);
+                if (cache_on) {
+                    r += ",\"cache\":" + llama_moe_json_nums(l.cache);
+                }
             } else {
                 r += ",\"flex\":" + llama_moe_json_str(l.flex);
             }

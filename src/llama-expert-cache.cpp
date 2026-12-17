@@ -1,0 +1,1049 @@
+#include "llama-expert-cache.h"
+#include "llama-expert-policy.h"
+
+#include "llama-impl.h"
+#include "llama-model.h"
+
+#include "ggml-cpp.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <queue>
+
+// docs/DECISIONS.md 72
+
+static const char * ec_env(const char * name) {
+    const char * v = getenv(name);
+    return v && *v ? v : nullptr;
+}
+
+llama_expert_cache_params llama_expert_cache_params::from_env() {
+    llama_expert_cache_params p;
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_WINDOW")) { p.window    = (uint32_t) std::max(1, atoi(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_DECAY"))  { p.decay     = std::min(1.0f, std::max(0.0f, (float) atof(v))); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_SWAPS"))  { p.max_swaps = (uint32_t) std::max(0, atoi(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_ADAPT"))  { p.adapt     = strcmp(v, "0") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_DIR"))    { p.dir       = v; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_SAVE_S")) { p.save_s    = std::max(0, atoi(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_TIMING")) { p.timing    = (uint32_t) std::max(0, atoi(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_MAX_MIB")) { p.max_bytes = (size_t) std::max(0.0, atof(v)*1048576.0); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_LOG"))    { p.log_every = std::max(0, atoi(v)); }
+    return p;
+}
+
+bool llama_expert_cache_params::enabled() {
+    const char * v = getenv("LLAMA_EXPERT_CACHE");
+    return !(v && strcmp(v, "0") == 0);
+}
+
+static int64_t ec_now_ms() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static constexpr size_t EC_PAD = 512; // read past the last expert (CUDA MMQ), zeroed
+
+// n experts (slots) of a [ne0, ne1, n_expert] tensor from slot s on, as a tensor of its own layout (for the copies)
+static ggml_tensor ec_slots_view(const ggml_tensor * t, int64_t s, int64_t n) {
+    ggml_tensor v = *t;
+    v.ne[2]    = n;
+    v.ne[3]    = 1;
+    v.nb[3]    = v.nb[2]*n;
+    v.data     = (uint8_t *) t->data + s*t->nb[2];
+    v.view_src = nullptr;
+    v.view_offs = 0;
+    return v;
+}
+
+// the expert weights of a layer in a fixed order, and its per-expert tensors (biases)
+static std::vector<ggml_tensor *> ec_layer_weights(const llama_layer & l) {
+    std::vector<ggml_tensor *> res;
+    for (ggml_tensor * t : { l.ffn_gate_exps, l.ffn_up_exps, l.ffn_gate_up_exps, l.ffn_down_exps }) {
+        if (t) {
+            res.push_back(t);
+        }
+    }
+    return res;
+}
+
+static std::vector<ggml_tensor *> ec_layer_per_expert(const llama_layer & l) {
+    std::vector<ggml_tensor *> res;
+    for (ggml_tensor * t : { l.ffn_gate_exps_b, l.ffn_up_exps_b, l.ffn_gate_up_exps_b, l.ffn_down_exps_b }) {
+        if (t) {
+            res.push_back(t);
+        }
+    }
+    return res;
+}
+
+static bool ec_is_host(const ggml_tensor * t) {
+    return t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+}
+
+// on the CPU side: a host buffer, or a CPU extra buffer (repacked)
+static bool ec_on_cpu(const ggml_tensor * t) {
+    if (!t || !t->buffer) {
+        return false;
+    }
+    ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    return ggml_backend_buffer_is_host(t->buffer) || (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU);
+}
+
+static bool ec_on_dev(const ggml_tensor * t, ggml_backend_dev_t dev) {
+    return t && t->buffer && !ggml_backend_buffer_is_host(t->buffer) &&
+        ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == dev;
+}
+
+struct llama_expert_cache::impl {
+    struct layer {
+        int il = -1;
+        bool ok = false;
+        int n_expert = 0;
+        std::vector<ggml_tensor *> w;          // model expert weights
+        std::vector<const ggml_tensor *> src;  // their original-format host instance (the upload source)
+        std::vector<ggml_tensor *> pe;         // per-expert tensors (biases)
+        size_t expert_bytes = 0;
+
+        // banks
+        ggml_context_ptr bctx;
+        ggml_backend_buffer_ptr bbuf;
+        std::vector<ggml_tensor *> bank; // per w
+        int k = 0;
+        std::vector<int> slot_expert; // [k], -1 = free
+        std::vector<int> expert_slot; // [n_expert], -1 = not cached (or uploading)
+        std::vector<int> pending;     // [n_expert], the slot an expert is being uploaded to, -1 = none
+
+        // tables: host mirrors of the device tensors
+        std::vector<int32_t> h_slot, h_cpu;
+        std::vector<float>   h_mask;
+        bool tables_dirty = true;
+
+        // counters
+        std::vector<double>   c;       // decaying
+        std::vector<uint32_t> win_sel; // this window (the counting op)
+        uint64_t win_total = 0, win_hit = 0;
+
+        // since the last report
+        uint64_t r_total = 0, r_hit = 0, r_swaps = 0, r_swap_bytes = 0, r_timed = 0;
+        double   r_cpu_us = 0, r_gpu_us = 0, r_copy_us = 0;
+        uint64_t t_total = 0, t_hit = 0, t_swaps = 0; // since the start (exit line)
+
+        llama_expert_cache_layer g;
+    };
+
+    const llama_model & model;
+    llama_expert_cache_params params;
+    std::string model_id;
+
+    ggml_backend_t     dev_backend = nullptr;
+    ggml_backend_dev_t dev         = nullptr;
+    ggml_backend_buffer_type_t dev_buft = nullptr;
+
+    ggml_backend_t       copy_backend = nullptr; // the uploads of the swaps, apart from the compute stream
+    ggml_backend_event_t ev_compute   = nullptr;
+    ggml_backend_event_t ev_copy      = nullptr;
+    bool swaps_pending = false;
+
+    std::vector<layer> layers;     // by il
+    std::vector<int>   cached_il;  // the layers that can be cached
+    int n_layers_moe = 0;
+
+    // tables and the device copies of the per-expert tensors
+    ggml_context_ptr tctx;
+    ggml_backend_buffer_ptr tbuf;
+    // host copies of the per-expert tensors that are on the device
+    ggml_context_ptr hctx;
+    ggml_backend_buffer_ptr hbuf;
+
+    bool released = true;
+    uint64_t gen = 1;
+
+    // window
+    uint64_t win_tokens = 0;
+    uint64_t n_windows = 0;      // closed in this process
+    uint64_t n_windows_loaded = 0;
+    uint64_t r_tokens = 0, r_windows = 0;
+    bool timing_next = false;    // the first generated ubatch of a timed window
+    int64_t t_last_save = 0;
+    bool stats_loaded = false;
+    std::string stats_path;
+    size_t last_logged_bytes = 0;
+
+    mutable std::vector<bool> warned;
+
+    // copy_experts lookups: the model tensor or its host instance -> (layer, index)
+    std::map<const ggml_tensor *, std::pair<int, int>> by_tensor;
+
+    impl(const llama_model & model, ggml_backend_t dev_backend, const std::string & model_id, const llama_expert_cache_params & params) :
+            model(model), params(params), model_id(model_id) {
+        const auto & hp = model.hparams;
+        layers.resize(model.layers.size());
+
+        std::map<const ggml_tensor *, const ggml_tensor *> host_of;
+        for (const auto & [w, h] : model.dual_weights) {
+            host_of[w] = h;
+        }
+
+        this->dev_backend = dev_backend;
+        dev = ggml_backend_get_device(dev_backend);
+        dev_buft = ggml_backend_dev_buffer_type(dev);
+        // the test aid LLAMA_EXPERT_CACHE_TEST_DEVICE=cpu: the CPU backend plays the device (both sides on the CPU)
+        const bool dev_is_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+
+        std::vector<std::pair<int, std::string>> skipped;
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            layer & L = layers[il];
+            L.il = (int) il;
+            const llama_layer & ml = model.layers[il];
+            L.w = ec_layer_weights(ml);
+            if (L.w.empty() || hp.n_expert == 0) {
+                continue;
+            }
+            n_layers_moe++;
+            L.n_expert = (int) L.w[0]->ne[2];
+            L.pe = ec_layer_per_expert(ml);
+
+            std::string why;
+            if (ml.ffn_up_exps_s || ml.ffn_gate_exps_s || ml.ffn_down_exps_s) {
+                why = "per-expert scales";
+            } else if (!ml.ffn_gate_inp || (!dev_is_cpu && !ec_on_dev(ml.ffn_gate_inp, dev))) {
+                why = "its router is not on the device";
+            }
+            for (ggml_tensor * t : L.w) {
+                if (!why.empty()) {
+                    break;
+                }
+                if (t->ne[2] != L.n_expert) {
+                    why = "expert tensors of different expert counts";
+                } else if (!ec_on_cpu(t)) {
+                    why = std::string(t->name) + " is not in host memory";
+                } else {
+                    // the upload source: the dual-buffer copy of a repacked weight, or the weight itself in a host buffer
+                    auto it = host_of.find(t);
+                    const ggml_tensor * s = it != host_of.end() ? it->second : (ec_is_host(t) ? t : nullptr);
+                    if (!s || !s->data) {
+                        why = std::string(t->name) + " has no original-format host copy (dual-buffer)";
+                    } else if (s->type != t->type || s->ne[2] != t->ne[2] || !ggml_is_contiguous(s)) {
+                        why = std::string(t->name) + ": its host copy has another layout";
+                    } else {
+                        L.src.push_back(s);
+                        L.expert_bytes += s->nb[2];
+                    }
+                }
+            }
+            if (!why.empty()) {
+                skipped.emplace_back((int) il, why);
+                continue;
+            }
+            L.ok = true;
+            cached_il.push_back((int) il);
+            for (size_t i = 0; i < L.w.size(); ++i) {
+                by_tensor[L.w[i]]   = { (int) il, (int) i };
+                by_tensor[L.src[i]] = { (int) il, (int) i };
+            }
+            L.c.assign(L.n_expert, 0.0);
+            L.win_sel.assign(L.n_expert, 0);
+            L.expert_slot.assign(L.n_expert, -1);
+            L.pending.assign(L.n_expert, -1);
+            L.h_slot.assign(L.n_expert, 0);
+            L.h_cpu.resize(L.n_expert);
+            L.h_mask.assign(L.n_expert, 0.0f);
+            for (int e = 0; e < L.n_expert; ++e) {
+                L.h_cpu[e] = e;
+            }
+        }
+        // a model on the CPU (no router on the device): one line from the caller; else each layer left out is a WARN
+        const bool cpu_model = cached_il.empty() && std::all_of(skipped.begin(), skipped.end(),
+            [](const std::pair<int, std::string> & x) { return x.second == "its router is not on the device"; });
+        for (const auto & [il, why] : skipped) {
+            if (!cpu_model) {
+                LLAMA_LOG_WARN("%s: expert cache: layer %d is not cached (%s): its experts run on the CPU only\n", __func__, il, why.c_str());
+            }
+        }
+        if (cached_il.empty()) {
+            return;
+        }
+
+        // the host copies of the per-expert tensors that are on the device (the CPU side reads them)
+        {
+            std::vector<ggml_tensor *> need;
+            for (int il : cached_il) {
+                for (ggml_tensor * t : layers[il].pe) {
+                    if (!ec_is_host(t)) {
+                        need.push_back(t);
+                    }
+                }
+            }
+            if (!need.empty()) {
+                ggml_init_params ip = { need.size()*ggml_tensor_overhead(), nullptr, true };
+                hctx.reset(ggml_init(ip));
+                std::map<const ggml_tensor *, ggml_tensor *> made;
+                for (ggml_tensor * t : need) {
+                    ggml_tensor * h = ggml_dup_tensor(hctx.get(), t);
+                    ggml_format_name(h, "%s.ecache_host", t->name);
+                    made[t] = h;
+                }
+                hbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hctx.get(), ggml_backend_cpu_buffer_type()));
+                if (!hbuf) {
+                    throw std::runtime_error("expert cache: failed to allocate the host copies of the expert biases");
+                }
+                ggml_backend_buffer_set_label(hbuf.get(), "expert cache host biases");
+                for (const auto & [t, h] : made) {
+                    ggml_backend_tensor_get(t, h->data, 0, ggml_nbytes(t));
+                    layers[by_layer_of(t)].g.host[t] = h;
+                }
+            }
+        }
+
+        stats_load();
+
+        if (!restore_tables()) {
+            throw std::runtime_error("expert cache: failed to allocate its device tables");
+        }
+
+        size_t max_b = 0;
+        for (int il : cached_il) {
+            max_b += layers[il].expert_bytes*layers[il].n_expert;
+        }
+        LLAMA_LOG_INFO("%s: expert cache: %zu of %d MoE layers, %d experts each, %.2f MiB per expert, all experts %.0f MiB; window %u tokens, "
+            "decay %.2f, %u swaps per layer and window, adapt %s, swaps %s; statistics %s\n", __func__,
+            cached_il.size(), n_layers_moe, layers[cached_il[0]].n_expert, layers[cached_il[0]].expert_bytes / 1048576.0,
+            max_b / 1048576.0, params.window, params.decay, params.max_swaps, params.adapt ? "on" : "off (a fixed set)",
+            copy_backend ? "on a copy stream" : "on the compute stream",
+            params.dir.empty() ? "not saved (LLAMA_EXPERT_CACHE_DIR unset)" :
+                (stats_path + (stats_loaded ? " (loaded, " + std::to_string(n_windows_loaded) + " windows)" : " (none yet)")).c_str());
+    }
+
+    int by_layer_of(const ggml_tensor * t) const {
+        for (int il : cached_il) {
+            for (ggml_tensor * p : layers[il].pe) {
+                if (p == t) {
+                    return il;
+                }
+            }
+        }
+        GGML_ABORT("expert cache: unknown per-expert tensor");
+    }
+
+    ~impl() {
+        if (!cached_il.empty()) {
+            save("exit");
+            uint64_t tot = 0, hit = 0, sw = 0;
+            for (int il : cached_il) {
+                tot += layers[il].t_total;
+                hit += layers[il].t_hit;
+                sw  += layers[il].t_swaps;
+            }
+            if (tot > 0) {
+                LLAMA_LOG_INFO("%s: expert cache: %llu windows, hit %.1f%% of %llu selections, %llu swaps\n", __func__,
+                    (unsigned long long) n_windows, 100.0*hit/tot, (unsigned long long) tot, (unsigned long long) sw);
+            }
+        }
+        release_device();
+    }
+
+    void release_device() {
+        if (copy_backend) {
+            ggml_backend_synchronize(copy_backend);
+        }
+        for (layer & L : layers) {
+            L.bank.clear();
+            L.bbuf.reset();
+            L.bctx.reset();
+            L.k = 0;
+            L.slot_expert.clear();
+            std::fill(L.expert_slot.begin(), L.expert_slot.end(), -1);
+            std::fill(L.pending.begin(), L.pending.end(), -1);
+            L.g.bank.clear();
+            L.g.dev.clear();
+            L.g.slot_of = L.g.mask = L.g.cpu_id = nullptr;
+            L.g.k = 0;
+        }
+        swaps_pending = false;
+        tbuf.reset();
+        tctx.reset();
+        if (ev_compute) { ggml_backend_event_free(ev_compute); ev_compute = nullptr; }
+        if (ev_copy)    { ggml_backend_event_free(ev_copy);    ev_copy    = nullptr; }
+        if (copy_backend) { ggml_backend_free(copy_backend); copy_backend = nullptr; }
+        released = true;
+        gen++;
+    }
+
+    // the tables and the device copies of the per-expert tensors that are in host memory, the copy stream
+    bool restore_tables() {
+        size_t n = 0;
+        for (int il : cached_il) {
+            n += 3 + layers[il].pe.size();
+        }
+        ggml_init_params ip = { n*ggml_tensor_overhead(), nullptr, true };
+        tctx.reset(ggml_init(ip));
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            L.g.il = il;
+            L.g.slot_of = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+            L.g.mask    = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, 1, L.n_expert);
+            L.g.cpu_id  = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+            ggml_format_name(L.g.slot_of, "ecache.slot_of-%d", il);
+            ggml_format_name(L.g.mask,    "ecache.mask-%d", il);
+            ggml_format_name(L.g.cpu_id,  "ecache.cpu_id-%d", il);
+            L.g.dev.clear();
+            for (ggml_tensor * t : L.pe) {
+                if (ec_on_dev(t, dev)) {
+                    continue; // the model's own device tensor
+                }
+                ggml_tensor * d = ggml_dup_tensor(tctx.get(), t);
+                ggml_format_name(d, "%s.ecache_dev", t->name);
+                L.g.dev[t] = d;
+            }
+            L.g.count_ud = &L;
+            L.g.backend  = dev_backend;
+        }
+        tbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(tctx.get(), dev_buft));
+        if (!tbuf) {
+            tctx.reset();
+            return false;
+        }
+        ggml_backend_buffer_set_label(tbuf.get(), "expert cache tables");
+        // as weights: the lookups run on the device
+        ggml_backend_buffer_set_usage(tbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            for (const auto & [t, d] : L.g.dev) {
+                const ggml_tensor * s = L.g.host.count(t) ? L.g.host.at(t) : t;
+                ggml_backend_tensor_set(d, s->data, 0, ggml_nbytes(t));
+            }
+            L.tables_dirty = true;
+            write_tables(L, false);
+        }
+
+        // the uploads of the swaps on their own stream, ordered with the compute by events
+        const char * cs = getenv("LLAMA_EXPERT_CACHE_COPY_STREAM");
+        if (!(cs && strcmp(cs, "0") == 0)) {
+            copy_backend = ggml_backend_dev_init(dev, nullptr);
+            ev_compute   = copy_backend ? ggml_backend_event_new(dev) : nullptr;
+            ev_copy      = copy_backend ? ggml_backend_event_new(dev) : nullptr;
+            if (!copy_backend || !ev_compute || !ev_copy) {
+                LLAMA_LOG_WARN("%s: expert cache: no copy stream with events on %s, the swaps are uploaded on the compute stream\n",
+                    __func__, ggml_backend_dev_name(dev));
+                if (ev_compute) { ggml_backend_event_free(ev_compute); ev_compute = nullptr; }
+                if (ev_copy)    { ggml_backend_event_free(ev_copy);    ev_copy    = nullptr; }
+                if (copy_backend) { ggml_backend_free(copy_backend); copy_backend = nullptr; }
+            }
+        }
+        released = false;
+        gen++;
+        return true;
+    }
+
+    // the host mirrors from the slot assignment, and the device tables (async on the compute stream unless sync)
+    void write_tables(layer & L, bool async) {
+        for (int e = 0; e < L.n_expert; ++e) {
+            const int s = L.expert_slot[e];
+            L.h_slot[e] = s >= 0 ? s : 0;
+            L.h_mask[e] = s >= 0 ? 1.0f : 0.0f;
+            L.h_cpu[e]  = s >= 0 ? -1 : e;
+        }
+        if (!L.g.slot_of) {
+            return;
+        }
+        if (async) {
+            ggml_backend_tensor_set_async(dev_backend, L.g.slot_of, L.h_slot.data(), 0, ggml_nbytes(L.g.slot_of));
+            ggml_backend_tensor_set_async(dev_backend, L.g.mask,    L.h_mask.data(), 0, ggml_nbytes(L.g.mask));
+            ggml_backend_tensor_set_async(dev_backend, L.g.cpu_id,  L.h_cpu.data(),  0, ggml_nbytes(L.g.cpu_id));
+        } else {
+            ggml_backend_tensor_set(L.g.slot_of, L.h_slot.data(), 0, ggml_nbytes(L.g.slot_of));
+            ggml_backend_tensor_set(L.g.mask,    L.h_mask.data(), 0, ggml_nbytes(L.g.mask));
+            ggml_backend_tensor_set(L.g.cpu_id,  L.h_cpu.data(),  0, ggml_nbytes(L.g.cpu_id));
+        }
+        L.tables_dirty = false;
+    }
+
+    size_t layer_bank_bytes(const layer & L, int k) const {
+        if (k <= 0) {
+            return 0;
+        }
+        const size_t align = ggml_backend_buft_get_alignment(dev_buft);
+        size_t res = 0;
+        for (const ggml_tensor * s : L.src) {
+            res += GGML_PAD(s->nb[2]*k + EC_PAD, align);
+        }
+        return res;
+    }
+
+    size_t bytes() const {
+        size_t res = 0;
+        for (int il : cached_il) {
+            if (layers[il].bbuf) {
+                res += ggml_backend_buffer_get_size(layers[il].bbuf.get());
+            }
+        }
+        return res;
+    }
+
+    // every expert of every cached layer, or the limit (LLAMA_EXPERT_CACHE_MAX_MIB) if lower
+    size_t max_bytes() const {
+        size_t res = 0;
+        for (int il : cached_il) {
+            res += layer_bank_bytes(layers[il], layers[il].n_expert);
+        }
+        return params.max_bytes > 0 ? std::min(res, params.max_bytes) : res;
+    }
+
+    std::vector<bool> cached_flags(const layer & L) const {
+        std::vector<bool> res(L.n_expert);
+        for (int e = 0; e < L.n_expert; ++e) {
+            res[e] = L.expert_slot[e] >= 0;
+        }
+        return res;
+    }
+
+    // wait for the uploads in flight and make them part of the cache (resize, release)
+    void finish_pending(bool sync) {
+        if (!swaps_pending) {
+            return;
+        }
+        if (ev_copy) {
+            if (sync) {
+                ggml_backend_event_synchronize(ev_copy);
+            } else {
+                ggml_backend_event_wait(dev_backend, ev_copy);
+            }
+        }
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            for (int e = 0; e < L.n_expert; ++e) {
+                if (L.pending[e] >= 0) {
+                    L.expert_slot[e] = L.pending[e];
+                    L.slot_expert[L.pending[e]] = e;
+                    L.pending[e] = -1;
+                    L.tables_dirty = true;
+                }
+            }
+        }
+        swaps_pending = false;
+    }
+
+    size_t resize(size_t target, const char * why) {
+        if (released || cached_il.empty()) {
+            return 0;
+        }
+        if (params.max_bytes > 0) {
+            target = std::min(target, params.max_bytes);
+        }
+        finish_pending(true);
+
+        // the new slot counts: the best experts over all layers by counter per byte, the layers evenly on ties
+        std::vector<std::vector<int>> order(layers.size());
+        std::vector<std::vector<double>> vals(layers.size());
+        std::vector<size_t> eb(layers.size(), 0);
+        for (int il : cached_il) {
+            const layer & L = layers[il];
+            order[il] = llama_ec::rank(L.c, cached_flags(L));
+            for (int e : order[il]) {
+                vals[il].push_back(L.c[e]);
+            }
+            eb[il] = L.expert_bytes;
+        }
+        const std::vector<int> nk = llama_ec::allocate(vals, eb, [&](int il, int k) { return layer_bank_bytes(layers[il], k); }, target);
+
+        const int64_t t0 = ggml_time_us();
+        const size_t before = bytes();
+        int n_changed = 0;
+        size_t uploaded = 0;
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            if (nk[il] == L.k) {
+                continue;
+            }
+            if (!realloc_layer(L, nk[il], order[il], uploaded)) {
+                LLAMA_LOG_WARN("%s: expert cache: layer %d: allocating %d slots failed, the layer keeps %d\n", __func__, il, nk[il], L.k);
+                continue;
+            }
+            n_changed++;
+        }
+        if (n_changed > 0) {
+            gen++;
+            int kmin = INT32_MAX, kmax = 0, slots = 0;
+            for (int il : cached_il) {
+                kmin = std::min(kmin, layers[il].k);
+                kmax = std::max(kmax, layers[il].k);
+                slots += layers[il].k;
+            }
+            LLAMA_LOG_INFO("%s: expert cache: %s: %.0f -> %.0f MiB (target %.0f MiB), %d slots (%d..%d per layer), %d layers reallocated, "
+                "%.0f MiB uploaded, %.1f ms\n", __func__, why, before / 1048576.0, bytes() / 1048576.0, target / 1048576.0, slots, kmin, kmax,
+                n_changed, uploaded / 1048576.0, (ggml_time_us() - t0) / 1000.0);
+        }
+        return bytes();
+    }
+
+    bool realloc_layer(layer & L, int k, const std::vector<int> & order, size_t & uploaded) {
+        // the experts to keep: the best k (the order puts the cached ones first on ties)
+        std::vector<int> keep(order.begin(), order.begin() + k);
+
+        ggml_context_ptr nctx;
+        ggml_backend_buffer_ptr nbuf;
+        std::vector<ggml_tensor *> nbank;
+        if (k > 0) {
+            ggml_init_params ip = { L.src.size()*ggml_tensor_overhead(), nullptr, true };
+            nctx.reset(ggml_init(ip));
+            const size_t align = ggml_backend_buft_get_alignment(dev_buft);
+            size_t size = layer_bank_bytes(L, k);
+            nbuf.reset(ggml_backend_buft_alloc_buffer(dev_buft, size));
+            if (!nbuf) {
+                return false;
+            }
+            ggml_backend_buffer_set_label(nbuf.get(), "expert cache");
+            ggml_backend_buffer_set_usage(nbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_buffer_clear(nbuf.get(), 0);
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(nbuf.get());
+            size_t off = 0;
+            for (size_t i = 0; i < L.src.size(); ++i) {
+                const ggml_tensor * s = L.src[i];
+                ggml_tensor * b = ggml_new_tensor_3d(nctx.get(), s->type, s->ne[0], s->ne[1], k);
+                GGML_ASSERT(b->nb[2] == s->nb[2]);
+                ggml_format_name(b, "ecache.%s", L.w[i]->name);
+                if (ggml_backend_tensor_alloc(nbuf.get(), b, base + off) != GGML_STATUS_SUCCESS) {
+                    return false;
+                }
+                off += GGML_PAD(s->nb[2]*k + EC_PAD, align);
+                nbank.push_back(b);
+            }
+        }
+
+        // fill: device copies of the kept cached ones, uploads of the rest
+        std::vector<int> nslot_expert(k, -1);
+        std::vector<int> nexpert_slot(L.n_expert, -1);
+        for (int s = 0; s < k; ++s) {
+            const int e = keep[s];
+            nslot_expert[s] = e;
+            nexpert_slot[e] = s;
+            for (size_t i = 0; i < L.src.size(); ++i) {
+                const size_t eb = L.src[i]->nb[2];
+                if (L.expert_slot[e] >= 0) {
+                    // one expert as a 1-slot view of each bank
+                    ggml_tensor tv_src = ec_slots_view(L.bank[i], L.expert_slot[e], 1);
+                    ggml_tensor tv_dst = ec_slots_view(nbank[i], s, 1);
+                    ggml_backend_tensor_copy(&tv_src, &tv_dst);
+                } else {
+                    ggml_backend_tensor_set(nbank[i], (const uint8_t *) L.src[i]->data + e*eb, s*eb, eb);
+                    uploaded += eb;
+                }
+            }
+        }
+        L.bank = nbank;
+        L.bbuf = std::move(nbuf);
+        L.bctx = std::move(nctx);
+        L.k = k;
+        L.slot_expert = nslot_expert;
+        L.expert_slot = nexpert_slot;
+        std::fill(L.pending.begin(), L.pending.end(), -1);
+        L.g.k = k;
+        L.g.bank.clear();
+        for (size_t i = 0; i < L.w.size() && k > 0; ++i) {
+            L.g.bank[L.w[i]] = nbank[i];
+        }
+        write_tables(L, false);
+        return true;
+    }
+
+    // the end of a window: decay, the swaps for the next one, the log line
+    bool close_window() {
+        n_windows++;
+        r_windows++;
+        bool changed = false;
+
+        // the uploads of the last window are done by now (or the compute stream waits for them): they become cached
+        if (swaps_pending) {
+            finish_pending(false);
+            changed = true;
+        }
+
+        uint64_t tot = 0, hit = 0, sw = 0;
+        size_t sw_bytes = 0;
+        double hmin = 2.0, hmax = -1.0;
+        int lmin = -1, lmax = -1;
+        std::vector<std::pair<int, std::vector<std::pair<int, int>>>> swaps; // il -> (expert, slot)
+
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            llama_ec::decay_add(L.c, L.win_sel, params.decay);
+            tot += L.win_total;
+            hit += L.win_hit;
+            L.r_total += L.win_total;
+            L.r_hit   += L.win_hit;
+            L.t_total += L.win_total;
+            L.t_hit   += L.win_hit;
+            if (L.win_total > 0) {
+                const double h = (double) L.win_hit / L.win_total;
+                if (h < hmin) { hmin = h; lmin = il; }
+                if (h > hmax) { hmax = h; lmax = il; }
+            }
+            L.win_total = L.win_hit = 0;
+
+            if (!params.adapt || L.k == 0 || params.max_swaps == 0 || released) {
+                continue;
+            }
+            // the best not cached against the worst cached: a swap if the counter is higher by at least one selection
+            std::vector<std::pair<int, int>> ls;
+            for (const auto & [e_out, e_in] : llama_ec::choose_swaps(L.c, cached_flags(L), params.max_swaps)) {
+                const int s = L.expert_slot[e_out];
+                L.expert_slot[e_out] = -1;
+                L.slot_expert[s] = -1;
+                L.pending[e_in] = s;
+                ls.emplace_back(e_in, s);
+            }
+            if (!ls.empty()) {
+                L.tables_dirty = true;
+                L.r_swaps += ls.size();
+                L.t_swaps += ls.size();
+                L.r_swap_bytes += ls.size()*L.expert_bytes;
+                sw += ls.size();
+                sw_bytes += ls.size()*L.expert_bytes;
+                swaps.emplace_back(il, std::move(ls));
+            }
+        }
+
+        // the tables: the uploads that finished are cached, the victims are not (the compute stream, before the next graph)
+        for (int il : cached_il) {
+            if (layers[il].tables_dirty && !released) {
+                write_tables(layers[il], true);
+            }
+        }
+        if (!swaps.empty()) {
+            changed = true;
+            // the victims' slots are free once the graphs queued before this point are done
+            ggml_backend_t up = copy_backend ? copy_backend : dev_backend;
+            if (copy_backend) {
+                ggml_backend_event_record(ev_compute, dev_backend);
+                ggml_backend_event_wait(copy_backend, ev_compute);
+            }
+            for (const auto & [il, ls] : swaps) {
+                layer & L = layers[il];
+                for (const auto & [e, s] : ls) {
+                    for (size_t i = 0; i < L.src.size(); ++i) {
+                        const size_t eb = L.src[i]->nb[2];
+                        ggml_backend_tensor_set_async(up, L.bank[i], (const uint8_t *) L.src[i]->data + e*eb, s*eb, eb);
+                    }
+                }
+            }
+            if (copy_backend) {
+                ggml_backend_event_record(ev_copy, copy_backend);
+                swaps_pending = true;
+            } else {
+                // the same stream: the uploads are done before the next graph, cached right away
+                swaps_pending = true;
+                finish_pending(false);
+                for (const auto & [il, ls] : swaps) {
+                    write_tables(layers[il], true);
+                }
+            }
+        }
+
+        if (params.timing > 0 && n_windows % params.timing == 0) {
+            timing_next = true;
+        }
+
+        const size_t b = bytes();
+        if (params.log_every > 0 && (n_windows % params.log_every == 0 || b != last_logged_bytes) && tot > 0) {
+            LLAMA_LOG_INFO("%s: expert cache: window %llu (%llu tokens): hit %.1f%% (layers %.0f%% at %d .. %.0f%% at %d), %llu swaps (%.1f MiB)%s, "
+                "cache %.0f MiB\n", __func__, (unsigned long long) n_windows, (unsigned long long) win_tokens, 100.0*hit/tot,
+                100.0*hmin, lmin, 100.0*hmax, lmax, (unsigned long long) sw, sw_bytes / 1048576.0,
+                copy_backend && sw > 0 ? " queued" : "", b / 1048576.0);
+            last_logged_bytes = b;
+        }
+
+        if (params.save_s > 0 && !params.dir.empty() && ec_now_ms() - t_last_save >= (int64_t) params.save_s*1000) {
+            save("periodic");
+        }
+        return changed;
+    }
+
+    // the counting op of a layer, on the CPU side of the mixed path: a = the selected experts, b = their CPU ids (-1 = cached)
+    static void count(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * ud) {
+        GGML_UNUSED(dst);
+        GGML_UNUSED(nth);
+        if (ith != 0) {
+            return;
+        }
+        auto * L = (layer *) ud;
+        const int64_t n = ggml_nelements(a);
+        const int32_t * ids = (const int32_t *) a->data;
+        const int32_t * cpu = (const int32_t *) b->data;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (e >= 0 && e < L->n_expert) {
+                L->win_sel[e]++;
+            }
+            L->win_total++;
+            L->win_hit += cpu[i] == -1;
+        }
+    }
+
+    // statistics file (llama_ec::stats_write): the decayed counters of every cached layer
+    void stats_load() {
+        if (params.dir.empty() || model_id.empty()) {
+            return;
+        }
+        stats_path = params.dir + "/" + model_id + ".expert-stats";
+        FILE * f = fopen(stats_path.c_str(), "rb");
+        if (!f) {
+            return;
+        }
+        std::string text;
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            text.append(buf, n);
+        }
+        fclose(f);
+        uint64_t nw = 0;
+        std::map<int, std::vector<double>> st;
+        bool ok = llama_ec::stats_read(text, (int) layers.size(), layers[cached_il[0]].n_expert, nw, st);
+        for (const auto & [il, c] : st) {
+            ok = ok && layers[il].ok && (int) c.size() == layers[il].n_expert;
+        }
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: expert cache: %s does not fit this model, the counters start from zero\n", __func__, stats_path.c_str());
+            return;
+        }
+        for (const auto & [il, c] : st) {
+            layers[il].c = c;
+        }
+        stats_loaded = true;
+        n_windows_loaded = nw;
+    }
+
+    void save(const char * why) {
+        if (params.dir.empty() || stats_path.empty() || cached_il.empty() || n_windows == 0) {
+            return;
+        }
+        t_last_save = ec_now_ms();
+        std::map<int, std::vector<double>> st;
+        for (int il : cached_il) {
+            st[il] = layers[il].c;
+        }
+        const std::string text = llama_ec::stats_write(n_windows_loaded + n_windows, (int) layers.size(), layers[cached_il[0]].n_expert, st);
+        const std::string tmp = stats_path + ".tmp";
+        FILE * f = fopen(tmp.c_str(), "wb");
+        if (!f) {
+            LLAMA_LOG_WARN("%s: expert cache: cannot write %s: %s\n", __func__, tmp.c_str(), strerror(errno));
+            return;
+        }
+        const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size() && fflush(f) == 0;
+        fclose(f);
+        if (!ok) {
+            remove(tmp.c_str());
+            return;
+        }
+#ifdef _WIN32
+        remove(stats_path.c_str());
+#endif
+        if (rename(tmp.c_str(), stats_path.c_str()) != 0) {
+            LLAMA_LOG_WARN("%s: expert cache: cannot rename %s: %s\n", __func__, tmp.c_str(), strerror(errno));
+            return;
+        }
+        LLAMA_LOG_INFO("%s: expert cache: statistics saved (%s): %s\n", __func__, why, stats_path.c_str());
+    }
+};
+
+
+llama_expert_cache::llama_expert_cache(const llama_model & model, ggml_backend_t dev_backend, const std::string & model_id,
+        const llama_expert_cache_params & params) : pimpl(new impl(model, dev_backend, model_id, params)) {
+}
+
+llama_expert_cache::~llama_expert_cache() = default;
+
+bool llama_expert_cache::usable() const {
+    return !pimpl->cached_il.empty();
+}
+
+int64_t llama_expert_cache::max_batch() {
+    // the op offload of the prompt starts at this batch size (GGML_OP_OFFLOAD_MIN_BATCH, default 32)
+    static int64_t v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+        v = e ? std::max(1, atoi(e)) - 1 : 31;
+    }
+    return v;
+}
+
+const llama_expert_cache_layer * llama_expert_cache::graph_layer(int il, int64_t n_tokens) const {
+    if (pimpl->released || il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok || n_tokens > max_batch() || n_tokens <= 0) {
+        return nullptr;
+    }
+    return &pimpl->layers[il].g;
+}
+
+uint64_t llama_expert_cache::generation() const { return pimpl->gen; }
+size_t llama_expert_cache::bytes() const { return pimpl->bytes(); }
+size_t llama_expert_cache::max_bytes() const { return pimpl->max_bytes(); }
+
+size_t llama_expert_cache::table_bytes() const {
+    return pimpl->tbuf ? ggml_backend_buffer_get_size(pimpl->tbuf.get()) : 0;
+}
+
+size_t llama_expert_cache::min_step() const {
+    size_t res = SIZE_MAX;
+    for (int il : pimpl->cached_il) {
+        res = std::min(res, pimpl->layers[il].expert_bytes);
+    }
+    return res == SIZE_MAX ? 0 : res;
+}
+
+ggml_backend_dev_t llama_expert_cache::device() const { return pimpl->dev; }
+
+ggml_custom2_op_t llama_expert_cache::count_fn() { return impl::count; }
+
+void llama_expert_cache::warn_once(int il, const char * why) const {
+    auto & w = pimpl->warned;
+    if (il < 0) {
+        return;
+    }
+    if ((size_t) il >= w.size()) {
+        w.resize(il + 1, false);
+    }
+    if (!w[il]) {
+        w[il] = true;
+        LLAMA_LOG_WARN("%s: expert cache: layer %d runs the old way (%s): its experts on the CPU only, not mixed\n", __func__, il, why);
+    }
+}
+
+size_t llama_expert_cache::resize(size_t target, const char * why) {
+    return pimpl->resize(target, why);
+}
+
+void llama_expert_cache::release() {
+    pimpl->finish_pending(true);
+    pimpl->release_device();
+}
+
+bool llama_expert_cache::restore(ggml_backend_t dev_backend) {
+    if (!pimpl->released) {
+        return true;
+    }
+    pimpl->dev_backend = dev_backend;
+    pimpl->dev = ggml_backend_get_device(dev_backend);
+    pimpl->dev_buft = ggml_backend_dev_buffer_type(pimpl->dev);
+    return pimpl->restore_tables();
+}
+
+bool llama_expert_cache::released() const { return pimpl->released; }
+
+bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
+    if (!generation || pimpl->cached_il.empty()) {
+        return false;
+    }
+    pimpl->win_tokens += n_tokens;
+    pimpl->r_tokens   += n_tokens;
+    pimpl->timing_next = false;
+    if (pimpl->win_tokens < pimpl->params.window) {
+        return false;
+    }
+    const bool changed = pimpl->close_window();
+    pimpl->win_tokens = 0;
+    return changed;
+}
+
+bool llama_expert_cache::want_timing() const {
+    return pimpl->timing_next && !pimpl->released;
+}
+
+void llama_expert_cache::add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us) {
+    if (il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok) {
+        return;
+    }
+    auto & L = pimpl->layers[il];
+    L.r_timed++;
+    L.r_cpu_us  += cpu_us;
+    L.r_gpu_us  += gpu_us > 0 ? gpu_us : 0;
+    L.r_copy_us += copy_us;
+}
+
+int64_t llama_expert_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+    if (pimpl->released || backend != pimpl->dev_backend) {
+        return 0;
+    }
+    const auto it = pimpl->by_tensor.find(w);
+    if (it == pimpl->by_tensor.end()) {
+        return 0;
+    }
+    const auto & L = pimpl->layers[it->second.first];
+    const int ip = it->second.second;
+    if (L.k == 0 || e < 0 || e >= L.n_expert || L.expert_slot[e] < 0) {
+        return 0;
+    }
+    int64_t n = 1;
+    while (e + n <= last && L.expert_slot[e + n] == L.expert_slot[e] + n) {
+        n++;
+    }
+    ggml_tensor src_v = ec_slots_view(L.bank[ip], L.expert_slot[e], n);
+    ggml_tensor dst_v = ec_slots_view(dst, e, n);
+    ggml_backend_tensor_copy_async(backend, backend, &src_v, &dst_v);
+    return n;
+}
+
+std::vector<int> llama_expert_cache::cached(int il) const {
+    std::vector<int> res;
+    if (il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok) {
+        return res;
+    }
+    const auto & L = pimpl->layers[il];
+    for (int e = 0; e < L.n_expert; ++e) {
+        if (L.expert_slot[e] >= 0) {
+            res.push_back(e);
+        }
+    }
+    return res;
+}
+
+void llama_expert_cache::report(int slot, int task) {
+    auto & P = *pimpl;
+    if (P.cached_il.empty() || P.r_tokens == 0) {
+        return;
+    }
+    uint64_t tot = 0, hit = 0, sw = 0, swb = 0;
+    double cpu = 0, gpu = 0, cpy = 0;
+    uint64_t timed = 0;
+    for (int il : P.cached_il) {
+        auto & L = P.layers[il];
+        // the window still open counts here too
+        const uint64_t lt = L.r_total + L.win_total, lh = L.r_hit + L.win_hit;
+        tot += lt; hit += lh; sw += L.r_swaps; swb += L.r_swap_bytes;
+        if (L.r_timed > 0) {
+            cpu += L.r_cpu_us / L.r_timed; gpu += L.r_gpu_us / L.r_timed; cpy += L.r_copy_us / L.r_timed;
+            timed = std::max(timed, L.r_timed);
+        }
+        LLAMA_LOG_INFO("expert_cache: slot %d, task %d: layer %d: %d slots, hit %.1f%% of %llu, %llu swaps (%.1f MiB)%s\n", slot, task, il,
+            L.k, lt ? 100.0*lh/lt : 0.0, (unsigned long long) lt, (unsigned long long) L.r_swaps, L.r_swap_bytes / 1048576.0,
+            L.r_timed ? format(", per token: CPU %.3f ms, device %.3f ms, sync %.3f ms (%llu timed)", L.r_cpu_us / L.r_timed / 1000.0,
+                L.r_gpu_us / L.r_timed / 1000.0, L.r_copy_us / L.r_timed / 1000.0, (unsigned long long) L.r_timed).c_str() : "");
+        L.r_total = L.r_hit = L.r_swaps = L.r_swap_bytes = L.r_timed = 0;
+        L.r_cpu_us = L.r_gpu_us = L.r_copy_us = 0;
+        L.t_total += L.win_total; L.t_hit += L.win_hit;
+        L.win_total = L.win_hit = 0; // the open window's counters are kept (win_sel), its hit share is reported here
+    }
+    LLAMA_LOG_INFO("expert_cache: slot %d, task %d: summary: %llu tokens in %llu windows, hit %.1f%% of %llu selections, %llu swaps (%.1f MiB), "
+        "cache %.0f MiB%s\n", slot, task, (unsigned long long) P.r_tokens, (unsigned long long) P.r_windows, tot ? 100.0*hit/tot : 0.0,
+        (unsigned long long) tot, (unsigned long long) sw, swb / 1048576.0, P.bytes() / 1048576.0,
+        timed ? format(", per token over the layers: CPU %.2f ms, device %.2f ms, sync %.2f ms", cpu / 1000.0, gpu / 1000.0, cpy / 1000.0).c_str() : "");
+    P.r_tokens = P.r_windows = 0;
+}
+
+void llama_expert_cache::save(const char * why) {
+    pimpl->save(why);
+}
+
+std::string llama_expert_cache::state() const {
+    const auto & P = *pimpl;
+    int slots = 0;
+    for (int il : P.cached_il) {
+        slots += P.layers[il].k;
+    }
+    return format("expert cache %.0f MiB (%d slots of %zu layers)%s", P.bytes() / 1048576.0, slots, P.cached_il.size(),
+        P.released ? ", released" : "");
+}

@@ -24,6 +24,8 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_expert_cache;
+struct llama_expert_cache_layer;
 
 struct llama_memory_context_i;
 
@@ -806,6 +808,10 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // the expert cache (docs/DECISIONS.md 72) and the generation of its banks (a new one builds the graph again)
+    const llama_expert_cache * ecache = nullptr;
+    uint64_t ecache_gen = 0;
+
     const llama_prec_policy * prec_policy = nullptr;
 
     const llama_hadamard * hdmd = nullptr;
@@ -911,7 +917,9 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            ecache     == other.ecache &&
+            ecache_gen == other.ecache_gen;
     }
 };
 
@@ -1069,6 +1077,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_expert_cache     * ecache;
 
     const llama_prec_policy * prec_policy;
 
@@ -1232,6 +1241,9 @@ struct llm_graph_context {
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
+
+    // the expert cache data of a MoE layer for the mixed path, nullptr for the old path (a reason is logged once)
+    const llama_expert_cache_layer * build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     ggml_tensor * build_moe_cache_slots(

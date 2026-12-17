@@ -67,6 +67,20 @@ static int64_t moe_trace_now_ms() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// the model identity of the MoE trace and the expert cache statistics: the same id after a reload (docs/DECISIONS.md 70, 72)
+static llama_moe_trace_model llama_moe_model_ident(const llama_model & model) {
+    llama_moe_trace_model m;
+    char buf[256];
+    m.name = llama_model_meta_val_str(&model, "general.name", buf, sizeof(buf)) >= 0 ? buf : "";
+    m.arch = llm_arch_name(model.arch);
+    llama_model_desc(&model, buf, sizeof(buf));
+    m.desc   = buf;
+    m.params = model.n_elements();
+    m.bytes  = model.size();
+    m.make_id();
+    return m;
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -842,6 +856,10 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size);
         }
 
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            ecache_init();
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -877,6 +895,13 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     model.ctx_unregister(this);
     moe_trace_close();
+    // the expert cache saves its statistics and frees its device memory while the backends are still there
+    if (ecache) {
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        ecache.reset();
+    }
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -1052,12 +1077,15 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    // the mixed MoE layers: the device side is queued before the CPU side computes (docs/DECISIONS.md 72)
+    ggml_backend_sched_set_overlap(sched.get(), ecache != nullptr, false);
 }
 
 bool llama_context::zones_reserve(uint32_t n_tokens) {
     llama_owner_scope owner_scope(owner_name()); // the buffers it makes (docs/DECISIONS.md 64)
     auto * kv = zones_kv_init > 0 ? zones_kv() : nullptr;
     if (!kv || !kv->is_dynamic()) {
+        ecache_static_step();
         return true;
     }
     // the zone step with the whole remaining prompt: the shrink or growth and the flex moves happen once, here
@@ -1082,9 +1110,18 @@ int64_t llama_context::zones_step_cost(int il, bool exps) const {
         (!exps && model.flex_whole(il) ? zones_layer_kv_bytes(il) : 0));
 }
 
-bool llama_context::zones_take() {
+bool llama_context::zones_take(int64_t want) {
     if (parked) {
         return false; // parked: nothing is on the device, the zone rule waits for the unpark
+    }
+    // the expert cache first, by what is wanted (docs/DECISIONS.md 72)
+    if (ecache && !ecache->released() && ecache->bytes() > 0) {
+        const size_t before = ecache->bytes();
+        const size_t after  = ecache_fit(-std::max<int64_t>(want, (int64_t) ecache->min_step()), "the KV or another allocation needs room");
+        if (after < before) {
+            zones_headroom += (int64_t) (before - after);
+            return true;
+        }
     }
     bool exps = false;
     const int il = model.flex_next(false, &exps);
@@ -1120,12 +1157,25 @@ int llama_context::zones_put_back() {
         zones_headroom -= cost;
         n++;
     }
+    // the expert cache takes what is left (docs/DECISIONS.md 72)
+    if (ecache && !ecache->released()) {
+        if (zones_measure(real) && real < zones_headroom) {
+            shortfall += zones_headroom - real;
+            zones_headroom = real;
+        }
+        const size_t before = ecache->bytes();
+        const size_t after  = ecache_fit(zones_headroom, "the budget allows");
+        if (after != before) {
+            zones_headroom -= (int64_t) after - (int64_t) before;
+            n += after > before ? 1 : 0;
+        }
+    }
     // the last step may still take the device below the margin: it goes off again
     int n_off = 0;
     while (n > 0 && zones_measure(real) && real < 0) {
         shortfall += std::max<int64_t>(0, zones_headroom - real);
         zones_headroom = std::min(zones_headroom, real);
-        if (!zones_take()) {
+        if (!zones_take(-real)) {
             break;
         }
         n--;
@@ -1200,6 +1250,7 @@ uint32_t llama_context::zones_shrink_target(uint32_t n_min) const {
 void llama_context::zones_step(uint32_t n_tokens) {
     auto * kv = zones_kv_init > 0 ? zones_kv() : nullptr;
     if (!kv || !kv->is_dynamic()) {
+        ecache_static_step();
         return;
     }
     // the previous batch must be done before buffers change; not synchronize(), that would account the queued batch in the perf stats
@@ -1220,15 +1271,16 @@ void llama_context::zones_step(uint32_t n_tokens) {
         }
     }
 
-    // zone rule (DESIGN-3zone.md 6.3): device memory budget, booked from the first step on
-    const bool rule = !model.flex_layers().empty();
+    // zone rule (DESIGN-3zone.md 6.3): device memory budget, booked from the first step on; the expert cache is the first
+    // elastic part (docs/DECISIONS.md 72)
+    const bool rule = !model.flex_layers().empty() || (ecache && !ecache->released());
     if (rule) {
         zones_internal_booked(); // the backend's own buffers grew or shrank in the last graphs
     }
     if (rule && !zones_headroom_set) {
         zones_headroom_set = true;
         size_t dev_free = 0, dev_total = 0;
-        ggml_backend_dev_t zdev = model.flex_gpu_dev(model.flex_layers().front());
+        ggml_backend_dev_t zdev = zones_dev();
         ggml_backend_dev_memory(zdev, &dev_free, &dev_total);
         if (!zones_mem_measured(zdev)) {
             // not measured by the backend: the kernel's figure if there is one, else the booking
@@ -1253,7 +1305,7 @@ void llama_context::zones_step(uint32_t n_tokens) {
     if (rule && zones_kv_size != 0 && kv->get_size() != zones_kv_size) {
         zones_headroom -= ((int64_t) kv->get_size() - (int64_t) zones_kv_size)*(int64_t) kv->cell_bytes(true);
     }
-    while (rule && zones_headroom < 0 && zones_take()) {
+    while (rule && zones_headroom < 0 && zones_take(-zones_headroom)) {
         n_off++;
     }
 
@@ -1277,7 +1329,7 @@ void llama_context::zones_step(uint32_t n_tokens) {
         if (zones_shrink_idle_us > 0 && idle*1e6 < zones_shrink_idle_us) {
             n = size;
             why = format("idle %.0f s < %.0f s", idle, zones_shrink_idle_us / 1e6);
-        } else if (rule && n_min < size && model.flex_next(true) < 0) {
+        } else if (rule && n_min < size && model.flex_next(true) < 0 && !ecache_below_max()) {
             n = size;
             why = "no flex layer is off";
         } else if (rule && n_min < size && !zones_at_start && used != 0 && t_now - zones_t_shrink_us < 1000000) {
@@ -1286,7 +1338,8 @@ void llama_context::zones_step(uint32_t n_tokens) {
             zones_t_shrink_us = t_now;
             sync();
             zones_clamp(true);
-            n = zones_shrink_target(n_min);
+            // the expert cache takes any room the shrink makes
+            n = ecache_below_max() ? n_min : zones_shrink_target(n_min);
             why = "a shrink lets no more flex steps back";
         }
         if (n < size) {
@@ -1303,7 +1356,7 @@ void llama_context::zones_step(uint32_t n_tokens) {
 
     // put the flex steps back, in reverse order, while the budget allows (weights, a whole layer also its K/V at the current size);
     // the budget is first set to what the device really has free (both ways: the freed memory is back by now)
-    if (rule && (shrunk || used == 0 || zones_at_start) && model.flex_next(true) >= 0) {
+    if (rule && (shrunk || used == 0 || zones_at_start) && (model.flex_next(true) >= 0 || ecache_below_max())) {
         sync();
         zones_clamp(true);
         n_on += zones_put_back();
@@ -1318,7 +1371,7 @@ void llama_context::zones_step(uint32_t n_tokens) {
         const uint32_t n = kv->dyn_round(used + n_tokens);
         // the copy path also needs the old and the new K/V of a layer at the same time (resize_peak), the VMM path does not
         auto need = [&]() { return (int64_t) ((n - kv->get_size())*kv->cell_bytes(true) + kv->resize_peak(n)); };
-        while (rule && need() > zones_headroom && zones_take()) {
+        while (rule && need() > zones_headroom && zones_take(need() - zones_headroom)) {
             n_off++;
         }
         if (rule && need() > zones_headroom) {
@@ -1542,6 +1595,111 @@ size_t llama_context::zones_layer_kv_bytes(int il) const {
     return res;
 }
 
+//
+// expert cache (docs/DECISIONS.md 72)
+//
+
+ggml_backend_t llama_context::ecache_backend() const {
+    // test aid: the CPU backend plays the device, so the mixed path runs (both sides one after the other) without a GPU
+    const char * test = getenv("LLAMA_EXPERT_CACHE_TEST_DEVICE");
+    if (test && strcmp(test, "cpu") == 0) {
+        return backend_cpu;
+    }
+    for (const auto & b : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+        if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            return b.get();
+        }
+    }
+    return nullptr;
+}
+
+void llama_context::ecache_init() {
+    if (!llama_expert_cache_params::enabled()) {
+        if (model.hparams.n_expert > 0) {
+            LLAMA_LOG_INFO("%s: expert cache: off (LLAMA_EXPERT_CACHE=0): the whole-layer placement\n", __func__);
+        }
+        return;
+    }
+    if (model.hparams.n_expert == 0 || model.no_alloc() || moe_cache) {
+        return;
+    }
+    ggml_backend_t dev = ecache_backend();
+    if (!dev) {
+        return;
+    }
+    auto ec = std::make_unique<llama_expert_cache>(model, dev, llama_moe_model_ident(model).id, llama_expert_cache_params::from_env());
+    if (!ec->usable()) {
+        LLAMA_LOG_INFO("%s: expert cache: no MoE layer keeps its experts in host memory, the cache is off\n", __func__);
+        return;
+    }
+    ecache = std::move(ec);
+}
+
+void llama_context::ecache_restore() {
+    if (!ecache || !ecache->released()) {
+        return;
+    }
+    ggml_backend_t dev = ecache_backend();
+    if (!dev || !ecache->restore(dev)) {
+        LLAMA_LOG_WARN("%s: expert cache: its tables did not fit the device, the experts run on the CPU until the next unpark\n", __func__);
+        return;
+    }
+    ecache_static_done = false;
+    gf_res_prev_active = nullptr;
+}
+
+bool llama_context::ecache_below_max() const {
+    return ecache && !ecache->released() && ecache->bytes() + ecache->min_step() <= ecache->max_bytes() &&
+        (ecache->bytes() == 0 || ecache->min_step() > 0);
+}
+
+size_t llama_context::ecache_fit(int64_t room, const char * why) {
+    if (!ecache || ecache->released()) {
+        return 0;
+    }
+    const size_t cur = ecache->bytes();
+    if (room > 0 && (size_t) room < ecache->min_step()) {
+        return cur; // not one more expert
+    }
+    const int64_t target = std::max<int64_t>(0, (int64_t) cur + room);
+    if (room > 0 && cur >= ecache->max_bytes()) {
+        return cur;
+    }
+    // the banks change: nothing may still read them
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    const size_t now = ecache->resize((size_t) target, why);
+    if (now != cur) {
+        gf_res_prev_active = nullptr;
+        moe_trace_placement("cache"); // the trace: the counts after this go with the new content
+    }
+    return now;
+}
+
+void llama_context::ecache_static_step() {
+    // without the zones' budget (no dynamic KV) the cache takes the free device memory minus the margin, at the first batch
+    // and at the start of a request when it shrank or after an unpark
+    if (!ecache || ecache->released() || parked || ecache_static_done) {
+        return;
+    }
+    ecache_static_done = true;
+    int64_t real = 0;
+    if (!zones_measure(real)) {
+        // nothing measures the device (or the test aid fixes it): the test aid's budget, else the whole cache
+        const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB");
+        real = env ? (int64_t) atoll(env) * 1024 * 1024 - (int64_t) ecache->bytes() : (int64_t) ecache->max_bytes();
+    }
+    ecache_fit(real, "the free device memory");
+}
+
+void llama_context::ecache_report(int slot, int task) {
+    if (ecache) {
+        ecache->report(slot, task);
+    }
+}
+
 void llama_context::zones_static(size_t extra) {
     // the flex band was sized from the K/V of the initial size; the static K/V needs extra more device memory: the same
     // order as the zone rule (experts first, closest to the CPU first), until it is freed (no budget yet, it is not booked)
@@ -1616,11 +1774,12 @@ void llama_context::zones_log_state(const char * what) {
     const std::string budget = zones_headroom_set ? std::to_string(zones_headroom / 1048576) : "-";
     const std::string drv_free = drv ? format("%.0f", dev_free / 1048576.0) : "-";
     LLAMA_LOG_INFO("%s: zones_state (%s): weights GPU %.0f MiB (%.0f%%), CPU %.0f MiB; flex %d/%zu layers on the GPU%s%s%s%s; "
-        "KV %u cells (%u used, %.0f MiB on the device)%s; device free: booked %s, driver %s, sysfs %s MiB (budget %s MiB, margin %.0f MiB)\n",
+        "KV %u cells (%u used, %.0f MiB on the device)%s%s; device free: booked %s, driver %s, sysfs %s MiB (budget %s MiB, margin %.0f MiB)\n",
         __func__, what,
         w_gpu / 1048576.0, w_all > 0 ? 100.0*w_gpu/w_all : 0.0, (w_all - w_gpu) / 1048576.0, n_flex_on, flex.size(),
         off.empty() ? "" : ", off: ", off.c_str(), exps.empty() ? "" : ", experts off: ", exps.c_str(), kv ? kv->get_size() : 0, kv ? kv->used_cells() : 0,
-        kv ? kv->get_size()*kv->cell_bytes(true) / 1048576.0 : 0.0, fixed.c_str(), booked.c_str(),
+        kv ? kv->get_size()*kv->cell_bytes(true) / 1048576.0 : 0.0, fixed.c_str(),
+        ecache ? ("; " + ecache->state()).c_str() : "", booked.c_str(),
         drv_free.c_str(), sys ? std::to_string(sys_free >> 20).c_str() : "-", budget.c_str(),
         zones_vram_margin / 1048576.0);
 }
@@ -2645,7 +2804,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         placement_check("before the first park");
         state_check("before the first park", false, true);
     }
-    if (park_profile_left > 0 && ubatch.n_tokens == 1) {
+    const bool profiled = park_profile_left > 0 && ubatch.n_tokens == 1; // each split timed alone: no overlap
+    if (profiled) {
         park_profile_left--;
         ggml_backend_sched_set_profile(sched.get(), 1, park_profile_tag);
     }
@@ -2675,11 +2835,42 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    // the expert cache: one generated token of every few windows is timed per layer (the two sides one after the other)
+    const bool ecache_mixed = ecache && !ecache->released() && !parked && (int64_t) ubatch.n_tokens <= llama_expert_cache::max_batch();
+    const bool ecache_timed = ecache_mixed && moe_stats_gen && ecache->want_timing(); // a generated token
+    if (ecache_timed) {
+        ggml_backend_sched_set_overlap(sched.get(), true, true);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (ecache_mixed) {
+        const ggml_backend_sched_overlap_time * ot = nullptr;
+        const int n_ot = ggml_backend_sched_get_overlap_times(sched.get(), &ot);
+        if (ecache_timed) {
+            ggml_backend_sched_set_overlap(sched.get(), true, false);
+            for (int i = 0; i < n_ot; ++i) {
+                const char * name = ot[i].cpu_node ? ggml_get_name(ot[i].cpu_node) : "";
+                const char * dash = strrchr(name, '-');
+                if (dash) {
+                    ecache->add_timing(atoi(dash + 1), ot[i].cpu_us, ot[i].dev_us, ot[i].copy_us);
+                }
+            }
+        }
+        // the mixed layers ran their two sides one after the other: no silent fallback
+        if (n_ot == 0 && ecache->bytes() > 0 && !profiled && ecache_overlap_warned < 1) {
+            ecache_overlap_warned++;
+            LLAMA_LOG_WARN("%s: expert cache: the scheduler did not overlap the device and the CPU side of the MoE layers%s\n", __func__,
+                cparams.cb_eval ? " (an eval callback is set: LLAMA_MOE_STATS or LLAMA_MOE_TRACE, measuring mode)" : "");
+        }
+        if (ecache->after_ubatch(ubatch.n_tokens, moe_stats_gen) && moe_trace_fd >= 0) {
+            moe_trace_placement("cache");
+        }
     }
 
     // a full generation window closes after its ubatch (the counts are on the host already: the callback read them, no sync
@@ -3750,6 +3941,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
+    // the mixed MoE layers of the expert cache: two sides of the expert part, the lookups and the count (docs/DECISIONS.md 72)
+    if (model.hparams.n_expert > 0 && llama_expert_cache_params::enabled()) {
+        res += model.hparams.n_layer()*(4*model.hparams.n_expert_used_max() + 64);
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3913,6 +4109,8 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.ecache      =*/ ecache.get(),
+        /*.ecache_gen  =*/ ecache ? ecache->generation() : 0,
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.layer_inp_dev =*/ layer_inp_dev,
@@ -4029,10 +4227,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             last++;
         }
 
-        // the experts in the MoE cache are copied from device memory, the others are uploaded
+        // the experts in the MoE cache (or the expert cache, docs/DECISIONS.md 72) are copied from device memory, the others
+        // are uploaded
         int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+        for (int64_t e = first; e <= last && (lctx->moe_cache || lctx->ecache); ) {
+            const int64_t n = lctx->moe_cache ? lctx->moe_cache->copy_experts(backend, src, dst, e, last) :
+                lctx->ecache->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
                 continue;
@@ -4975,6 +5175,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (ecache && !ecache->released()) {
+        ret[ggml_backend_dev_buffer_type(ecache->device())].context += ecache->bytes() + ecache->table_bytes();
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -5919,15 +6122,7 @@ void llama_context::moe_trace_open(const char * path) {
 #else
     moe_trace_ids.pid = (int64_t) getpid();
 #endif
-    auto & m = moe_trace_model;
-    char buf[256];
-    m.name = llama_model_meta_val_str(&model, "general.name", buf, sizeof(buf)) >= 0 ? buf : "";
-    m.arch = llm_arch_name(model.arch);
-    llama_model_desc(&model, buf, sizeof(buf));
-    m.desc   = buf;
-    m.params = model.n_elements();
-    m.bytes  = model.size();
-    m.make_id();
+    moe_trace_model = llama_moe_model_ident(model);
     // the MoE layers: the ones with expert tensors
     for (uint32_t il = 0; il < hparams.n_layer(); il++) {
         const std::string pfx = "blk." + std::to_string(il) + ".";
@@ -5940,7 +6135,7 @@ void llama_context::moe_trace_open(const char * path) {
     }
     LLAMA_LOG_INFO("%s: moe_trace: the router's expert choices of every request and phase and the expert placement go to the "
         "trace file as JSON lines (model %s, %zu MoE layers, %u experts, generation windows of %d tokens); the eval callback syncs after every MoE layer, the "
-        "speed is not the usual one\n", __func__, m.id.c_str(), moe_trace_layers.size(), hparams.n_expert, moe_trace_win_size);
+        "speed is not the usual one\n", __func__, moe_trace_model.id.c_str(), moe_trace_layers.size(), hparams.n_expert, moe_trace_win_size);
 }
 
 void llama_context::moe_trace_close() {
@@ -6015,6 +6210,8 @@ void llama_context::moe_trace_placement(const char * reason) {
     llama_moe_trace_placement pl;
     pl.model         = moe_trace_model;
     pl.parked        = parked;
+    pl.cache_on      = ecache != nullptr;
+    pl.cache_bytes   = ecache ? ecache->bytes() : 0;
     pl.n_layer       = hparams.n_layer();
     pl.n_expert      = hparams.n_expert;
     pl.n_expert_used = hparams.n_expert_used_max();
@@ -6025,6 +6222,9 @@ void llama_context::moe_trace_placement(const char * reason) {
         l.n_expert = hparams.n_expert;
         l.n_used   = hparams.n_expert_used(il);
         l.flex     = flex.count((int) il) ? (model.flex_whole((int) il) ? "layer" : "exps") : "none";
+        if (ecache) {
+            l.cache = ecache->cached((int) il);
+        }
     }
     for (const auto & [name, t] : model.tensors_by_name) {
         int il = -1;
@@ -6106,6 +6306,10 @@ void llama_context::moe_trace_window_close() {
     moe_trace_wins.push_back(std::move(win));
     moe_trace_win_cur = moe_trace_window();
     moe_trace_win.clear();
+}
+
+void llama_expert_cache_report(llama_context * ctx, int32_t slot, int32_t task) {
+    ctx->ecache_report(slot, task);
 }
 
 void llama_moe_trace_report(llama_context * ctx, int32_t slot, int32_t task) {
@@ -6389,6 +6593,14 @@ bool llama_context::park(bool to_park) {
                 park_compute += backend_buf_exp_size[i];
             }
         }
+        // the expert cache goes first: its statistics are saved, its device memory freed (docs/DECISIONS.md 72)
+        if (ecache && !ecache->released()) {
+            ggml_backend_sched_synchronize(sched.get());
+            ecache->save("park");
+            const size_t freed = ecache->bytes() + ecache->table_bytes();
+            ecache->release();
+            zones_headroom += (int64_t) freed; // booked back (the unpark measures again where it can)
+        }
         // all or nothing (docs/DECISIONS.md 64): each failure puts back what moved: this context's memory (K/V, recurrent state,
         // any other memory buffer), the weights, then the other contexts' parts (their schedulers plan on the host, so the
         // weights are there before)
@@ -6424,6 +6636,7 @@ bool llama_context::park(bool to_park) {
             }
             others_back();
             park_error = err;
+            ecache_restore(); // empty: the zone rule fills it again
             sched_need_reserve = true;
             sched_reserve();
             gf_res_prev_active = nullptr;
@@ -6519,6 +6732,9 @@ bool llama_context::park(bool to_park) {
     zones_kv_gen = 0;
     const int64_t t3 = ggml_time_us();
     std::string flex_back;
+    if (!to_park && ok) {
+        ecache_restore(); // tables and copy stream on the device of the model now, the banks fill with the budget below
+    }
     if (!to_park && ok && zones_kv_init > 0) {
         // the zones are measured again: the budget follows the free device memory now (the compute buffer of the new
         // scheduler is in it); the flex steps come back while their cost fits the budget, the rest stays on the CPU

@@ -1337,6 +1337,12 @@ struct ggml_backend_sched {
     int  profile_n;
     char profile_tag[64];
 
+    // ggml_backend_sched_set_overlap / ggml_backend_sched_split_before
+    bool overlap;
+    bool overlap_timed;
+    std::unordered_set<const struct ggml_tensor *> * split_before;
+    std::vector<struct ggml_backend_sched_overlap_time> * overlap_times;
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1863,6 +1869,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
 
+            // a requested split start (ggml_backend_sched_split_before), unless the split is empty
+            if (!need_new_split && node_backend_id == cur_backend_id && sched->split_before && i > split->i_start &&
+                sched->split_before->count(node)) {
+                need_new_split = true;
+            }
+
             if (node_backend_id != cur_backend_id || need_new_split) {
                 split->i_end = i;
                 i_split++;
@@ -2249,6 +2261,34 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 }
 
+// the inputs of a split; the weights in host memory last, so that the copy callback can read the other inputs of the split
+static void ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split) {
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+        }
+    }
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+        }
+    }
+}
+
+// true if no input of `next` is made by a node of `split`
+static bool ggml_backend_sched_reads_none(const struct ggml_backend_sched_split * next, const struct ggml_backend_sched_split * split) {
+    for (int i = 0; i < next->n_inputs; i++) {
+        const struct ggml_tensor * in = next->inputs[i];
+        for (int j = 0; j < split->graph.n_nodes; j++) {
+            const struct ggml_tensor * n = split->graph.nodes[j];
+            if (in == n || in->view_src == n || (n->view_src && n->view_src == in)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // GGML_SCHED_TIMING=N (test aid): every N graphs, the time per graph in the input copies, the compute calls and the
 // final wait, per backend
 static int ggml_sched_timing_every(void) {
@@ -2287,10 +2327,64 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
     }
 
+    // ggml_backend_sched_set_overlap: not with the eval callback or the profile, they time or read every split on its own
+    const bool overlap = sched->overlap && !sched->callback_eval && !profile;
+    if (sched->overlap_times) {
+        sched->overlap_times->clear();
+    }
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        // a CPU split and a device split after it that reads nothing it makes: the device split is queued first, the CPU
+        // computes meanwhile (timed: one after the other, each synchronously)
+        if (overlap && split_backend_id == sched->n_backends - 1 && split_id + 1 < sched->n_splits &&
+            splits[split_id + 1].backend_id != split_backend_id && split->graph.n_nodes > 0 &&
+            ggml_backend_sched_reads_none(&splits[split_id + 1], split)) {
+            struct ggml_backend_sched_split * next = &splits[split_id + 1];
+            const int next_backend_id = next->backend_id;
+            ggml_backend_t next_backend = sched->backends[next_backend_id];
+            struct ggml_backend_sched_overlap_time ot = { split->graph.nodes[0], 0, -1, 0 };
+            if (sched->overlap_timed) {
+                for (int b = 0; b < sched->n_backends; b++) {
+                    ggml_backend_synchronize(sched->backends[b]);
+                }
+            }
+            const int64_t o0 = ggml_time_us();
+            ggml_backend_sched_copy_inputs(sched, split);
+            const int64_t o1 = ggml_time_us();
+            ot.copy_us = o1 - o0;
+            ggml_backend_sched_copy_inputs(sched, next);
+            enum ggml_status ec = ggml_backend_graph_compute_async(next_backend, &next->graph);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+            if (sched->events[next_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_record(sched->events[next_backend_id][sched->cur_copy], next_backend);
+            }
+            if (sched->overlap_timed) {
+                ggml_backend_synchronize(next_backend);
+                ot.dev_us = ggml_time_us() - o1;
+            }
+            const int64_t o2 = ggml_time_us();
+            ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+            ot.cpu_us = ggml_time_us() - o2;
+            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+            }
+            if (!sched->overlap_times) {
+                sched->overlap_times = new std::vector<struct ggml_backend_sched_overlap_time>();
+            }
+            sched->overlap_times->push_back(ot);
+            prev_backend_id = next_backend_id;
+            split_id++;
+            continue;
+        }
 
         if (profile) {
             // the weights a device split reads: in a host buffer (a device computing from host memory), or a data pointer
@@ -2344,16 +2438,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         const int64_t tc0 = timing ? ggml_time_us() : 0;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
-            }
-        }
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
-            }
-        }
+        ggml_backend_sched_copy_inputs(sched, split);
 
         const int64_t tc1 = timing ? ggml_time_us() : 0;
         if (timing) {
@@ -2570,6 +2655,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     delete sched->weight_alt;
+    delete sched->split_before;
+    delete sched->overlap_times;
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
@@ -2595,6 +2682,9 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         ggml_hash_set_reset(&sched->hash_set);
         memset(sched->hv_tensor_backend_ids, -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
         memset(sched->hv_tensor_copies,       0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+        if (sched->split_before) {
+            sched->split_before->clear();
+        }
         sched->is_reset = true;
     }
     sched->is_alloc = false;
@@ -2775,6 +2865,34 @@ void ggml_backend_sched_set_profile(ggml_backend_sched_t sched, int n, const cha
     GGML_ASSERT(sched);
     sched->profile_n = n > 0 ? n : 0;
     snprintf(sched->profile_tag, sizeof(sched->profile_tag), "%s", tag ? tag : "");
+}
+
+void ggml_backend_sched_set_overlap(ggml_backend_sched_t sched, bool enable, bool timed) {
+    GGML_ASSERT(sched);
+    sched->overlap       = enable;
+    sched->overlap_timed = enable && timed;
+}
+
+void ggml_backend_sched_split_before(ggml_backend_sched_t sched, struct ggml_tensor * node) {
+    GGML_ASSERT(sched);
+    if (!sched->split_before) {
+        sched->split_before = new std::unordered_set<const struct ggml_tensor *>();
+    }
+    sched->split_before->insert(node);
+}
+
+int ggml_backend_sched_get_overlap_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_overlap_time ** times) {
+    GGML_ASSERT(sched);
+    if (!sched->overlap_times || sched->overlap_times->empty()) {
+        if (times) {
+            *times = NULL;
+        }
+        return 0;
+    }
+    if (times) {
+        *times = sched->overlap_times->data();
+    }
+    return (int) sched->overlap_times->size();
 }
 
 ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node) {

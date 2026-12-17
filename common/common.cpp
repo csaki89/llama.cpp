@@ -1244,7 +1244,59 @@ static void common_auto_zones(common_params & params, const llama_model_params &
         const std::vector<llama_model_tensor_buft_override> & ovr_user,
         llama_model_params & mparams, llama_context_params & cparams, const common_fit_extra_model * extra);
 
+// the expert count of a model file (<arch>.expert_count), 0 if it has none or cannot be read
+static uint32_t common_gguf_n_expert(const std::string & fname) {
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return 0;
+    }
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return 0;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (id < 0 || gguf_get_kv_type(gguf_ctx.get(), id) != GGUF_TYPE_UINT32) {
+        return 0;
+    }
+    return gguf_get_val_u32(gguf_ctx.get(), id);
+}
+
+// expert cache (docs/DECISIONS.md 72): a MoE model keeps every expert in host memory (as --cpu-moe), the fit places the rest,
+// and the device memory left becomes the cache of the most used experts; LLAMA_EXPERT_CACHE=0 keeps the whole-layer placement
+static void common_expert_cache_placement(common_params & params, llama_model_params & mparams) {
+    const char * env = getenv("LLAMA_EXPERT_CACHE");
+    if ((env && strcmp(env, "0") == 0) || params.model.path.empty() || common_gguf_n_expert(params.model.path) == 0) {
+        return;
+    }
+    auto & ovr = params.tensor_buft_overrides;
+    const llama_model_tensor_buft_override exps = llm_ffn_exps_cpu_override();
+    size_t i = 0;
+    for (; i < ovr.size() && ovr[i].pattern != nullptr; ++i) {
+        if (strcmp(ovr[i].pattern, exps.pattern) == 0) {
+            return; // --cpu-moe given
+        }
+    }
+    if (i == ovr.size()) {
+        ovr.push_back(exps);
+        ovr.push_back({ nullptr, nullptr });
+    } else {
+        ovr[i] = exps;
+        if (i + 1 == ovr.size()) {
+            ovr.push_back({ nullptr, nullptr });
+        }
+    }
+    mparams.tensor_buft_overrides = ovr.data();
+    COM_INF("%s: expert cache: the experts of the MoE layers stay in host memory, the rest is placed on the devices\n", __func__);
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+    common_expert_cache_placement(params, mparams);
+
     if (!params.fit_params) {
         return;
     }
@@ -1650,6 +1702,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         // the warmup's expert choices go to a line of their own (slot and task -1), not into the first request's
         // (LLAMA_MOE_TRACE only, docs/DECISIONS.md 70)
         llama_moe_trace_report(lctx, -1, -1);
+        llama_expert_cache_report(lctx, -1, -1);
 
         // reset samplers to reset RNG state after warmup to the seeded state
         res->reset_samplers();

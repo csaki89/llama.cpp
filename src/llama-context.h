@@ -10,6 +10,7 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-stats.h"
 #include "llama-moe-trace.h"
+#include "llama-expert-cache.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -323,6 +324,17 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
+    // expert cache (docs/DECISIONS.md 72): the experts in host memory, the most used ones cached on the device
+    llama_expert_cache_ptr ecache;
+    ggml_backend_t ecache_backend() const;  // the device backend of the cache (the first GPU)
+    void   ecache_init();
+    void   ecache_restore();                 // after an unpark (or a move): tables and copy stream again, empty banks
+    size_t ecache_fit(int64_t room, const char * why); // grow by up to room bytes (the budget), or shrink by -room
+    bool   ecache_below_max() const;         // the cache could take more device memory
+    void   ecache_static_step();             // without the zones' budget: the cache follows the free device memory
+    bool   ecache_static_done = false;
+    int    ecache_overlap_warned = 0;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
@@ -413,6 +425,7 @@ public:
     // the MoE expert trace (LLAMA_MOE_TRACE=<file>, docs/DECISIONS.md 70): the counts of the request (one line per phase) and
     // starts again; the placement line, written if it changed since the last one
     void moe_trace_report(int slot, int task);
+    void ecache_report(int slot, int task);
     void moe_trace_placement(const char * reason);
     size_t park_drop_demoted();
     // llama_move_device: the model's GPU part to another GPU device of the process (parked first, back unparked there)
@@ -604,7 +617,7 @@ private:
     void     zones_static(size_t extra);
     // a flex step (a layer, or the experts of a whole layer): its device bytes; take the next one off; put back while the budget allows
     int64_t  zones_step_cost(int il, bool exps) const;
-    bool     zones_take();
+    bool     zones_take(int64_t want = 0); // want: the bytes wanted (the expert cache shrinks by that much)
     int      zones_put_back();
     bool     zones_measure(int64_t & real); // the measured free device memory minus the margin (driver / sysfs, the lower)
     // the KV size to shrink to: the largest one, not below n_min, that lets the most flex steps that are off come back (the size: none)

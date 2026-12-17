@@ -398,6 +398,23 @@ extern "C" {
     // overlap of the backends for those graphs. n = 0 stops it.
     GGML_API void                 ggml_backend_sched_set_profile(ggml_backend_sched_t sched, int n, const char * tag);
 
+    // Overlap: a split of the CPU backend followed by a split of another backend that reads nothing the CPU split makes runs
+    // at the same time as it: its inputs are copied first, the other split is queued (async), then the CPU computes. Off by
+    // default. `timed`: the pairs run one after the other instead, each timed synchronously (see get_overlap_times).
+    GGML_API void                 ggml_backend_sched_set_overlap(ggml_backend_sched_t sched, bool enable, bool timed);
+    // the node starts a new split (in the same backend too); kept until the next reset, like the tensor backends
+    GGML_API void                 ggml_backend_sched_split_before(ggml_backend_sched_t sched, struct ggml_tensor * node);
+
+    // the overlapped pairs of the last graph compute: the first node of the CPU split, its compute, the other split's compute
+    // (only when timed, else -1) and the input copies of the CPU split (when timed: after the device was idle)
+    struct ggml_backend_sched_overlap_time {
+        const struct ggml_tensor * cpu_node;
+        int64_t cpu_us;
+        int64_t dev_us;
+        int64_t copy_us;
+    };
+    GGML_API int                  ggml_backend_sched_get_overlap_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_overlap_time ** times);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 

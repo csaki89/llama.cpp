@@ -325,7 +325,8 @@ static void check_trace(const std::vector<json> & lines, int win) {
             (unsigned long long) one, (unsigned long long) want);
         CHECK(l["rest_bytes"].get<uint64_t>() > 0 && l["rest_on"] == "cpu", "layer %d: the rest", (int) l["il"]);
         if (l["exps_buft"] == json::array({ "CPU_REPACK" })) {
-            CHECK(l["host_copy"] == json::array({ "CPU" }), "layer %d: the dual-buffer copies of the repacked experts: %s",
+            // the CPU buffer (the test aid) in a CPU-only build, the device's host buffer in a GPU build
+            CHECK(l["host_copy"].size() == 1, "layer %d: the dual-buffer copies of the repacked experts: %s",
                 (int) l["il"], l["host_copy"].dump().c_str());
         }
     }
