@@ -293,6 +293,8 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    // the expert cache: a CPU side with no selection to compute is skipped (docs/DECISIONS.md 74)
+    static bool sched_skip_cpu(ggml_cgraph * graph, void * user_data);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -334,6 +336,8 @@ private:
     void   ecache_static_step();             // without the zones' budget: the cache follows the free device memory
     bool   ecache_static_done = false;
     int64_t zones_ecache_keep = 0;           // the K/V growth of the batch about to run, kept from the cache's growth
+    bool   ecache_ubatch_gen  = false;       // the ubatch computed now is generation (the skip callback's statistics)
+    bool   ecache_wall_next   = false;       // the next generated token is timed as a whole (overlapped)
     int    ecache_overlap_warned = 0;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

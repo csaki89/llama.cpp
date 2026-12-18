@@ -28,6 +28,9 @@ struct llama_expert_cache_params {
     size_t      max_bytes = 0;     // LLAMA_EXPERT_CACHE_MAX_MIB: upper limit of the device cache (0 = none)
     size_t      step_bytes = (size_t) 256 << 20; // LLAMA_EXPERT_CACHE_STEP_MIB: a resize grows only by this much or more, a shrink frees at least this much
     int         log_every = 1;     // LLAMA_EXPERT_CACHE_LOG: a window line every N windows (0 = none)
+    bool        overlap   = true;  // LLAMA_EXPERT_CACHE_OVERLAP: the device side in a split of its own, queued before the CPU side
+    bool        prefill   = true;  // LLAMA_EXPERT_CACHE_PREFILL: large batches take the mixed path too ...
+    float       prefill_min_hit = 0.8f; // LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT: ... when the counters' expected hit share is this or more
 
     static llama_expert_cache_params from_env();
     // LLAMA_EXPERT_CACHE: on unless "0" (the old whole-layer placement)
@@ -51,8 +54,11 @@ struct llama_expert_cache_layer {
     std::map<const ggml_tensor *, ggml_tensor *> dev;
     std::map<const ggml_tensor *, ggml_tensor *> host;
 
-    void * count_ud = nullptr; // user data of the counting op (the CPU side)
+    // the counts of the selections (generation), on the device: cnt += the column sums of onehot[ids]
+    ggml_tensor * cnt    = nullptr; // F32 [1, n_expert]
+    ggml_tensor * onehot = nullptr; // F32 [n_expert, n_expert], the identity
 
+    int n_expert = 0;
     ggml_backend_t backend = nullptr; // the device side
 };
 
@@ -75,8 +81,18 @@ public:
     // ubatches of up to this many tokens take the mixed path (op offload starts above it)
     static int64_t max_batch();
 
-    // the counting op of the CPU side (ggml_map_custom2: the selected experts, their CPU ids; user data: count_ud)
-    static ggml_custom2_op_t count_fn();
+    // the mixed path overlaps the two sides (LLAMA_EXPERT_CACHE_OVERLAP, on): the device side in a split of its own
+    bool overlap() const;
+    // a cached layer with some of its experts on the device and some not (a layer with a CPU and a device side)
+    bool has_mixed() const;
+
+    // the CPU side of a layer's ubatch, from the skip callback: its selections and those not cached (0: skipped)
+    void note_cpu_side(int il, bool generation, int64_t n_sel, int64_t n_cpu);
+
+    // the time of a timed token: the splits outside the pairs, its whole time; and the time of an overlapped token
+    void set_breakdown(const ggml_backend_sched_breakdown & bd, int64_t wall_us);
+    void set_token_wall(int64_t wall_us);
+    void timed_begin(); // a timed token starts: its pair times from zero
 
     // the graph changes when the banks were reallocated
     uint64_t generation() const;
@@ -105,7 +121,7 @@ public:
 
     // the scheduler's timing request for the next graph (one token per timed window), and the times it measured
     bool want_timing() const;
-    void add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us);
+    void add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us, bool skipped);
     void set_graph_info(int n_splits, int n_pairs);
 
     // the experts of a host weight (or of its host copy) that are in the cache, from expert e up to last, copied to dst

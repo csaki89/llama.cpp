@@ -262,7 +262,8 @@ static std::string log_text;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     std::lock_guard<std::mutex> lock(log_mutex);
     log_text += text;
-    if (level == GGML_LOG_LEVEL_ERROR) {
+    static const bool verbose = getenv("TEST_EXPERT_CACHE_VERBOSE") != nullptr; // every log line to stderr
+    if (level == GGML_LOG_LEVEL_ERROR || verbose) {
         fputs(text, stderr);
     }
 }
@@ -386,14 +387,18 @@ static bool run_resizes(const std::string & path, bool gpu, std::vector<float> &
     cp.op_offload = false;
     llama_context * ctx = llama_init_from_model(model, cp);
     bool ok = ctx != nullptr;
-    const size_t sizes[] = { 0, 70u << 10, 4u << 20, 150u << 10, 4u << 20, 0 }; // 0 first: as loaded
+    // as loaded (every expert), part, all, part, less, all; the 48-token prompts (odd) with a cache
+    const size_t sizes[] = { 0, 150u << 10, 4u << 20, 300u << 10, 70u << 10, 4u << 20 };
+    static_assert(16 + 4 + 48 + 4 + 16 + 4 + 48 + 4 + 16 + 4 + 48 + 4 <= 256, "the context");
     int pos = 0;
     for (size_t i = 0; ok && i < sizeof(sizes)/sizeof(sizes[0]); i++) {
         if (i > 0) {
             llama_expert_cache_resize(ctx, sizes[i]);
         }
-        ok = run_request(ctx, 16, 4, pos, logits);
-        pos += 20;
+        const int n_prompt = i % 2 ? 48 : 16; // a large batch (the prompt's mixed path) and a small one
+        ok = run_request(ctx, n_prompt, 4, pos, logits);
+        llama_expert_cache_report(ctx, 0, (int) i);
+        pos += n_prompt + 4;
     }
     llama_free(ctx);
     llama_model_free(model);
@@ -424,6 +429,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     set_env("LLAMA_EXPERT_CACHE_DECAY", "0.5");
     set_env("LLAMA_EXPERT_CACHE_TIMING", "1");
     set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT", "0"); // the large batches (48 tokens) on the mixed path too
 
     // the old path: the cache off, the same placement
     std::vector<float> ref;
@@ -466,6 +472,12 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         CHECK(log_text.find("runs the old way") == std::string::npos, "%s, %s MiB: no layer runs the old way", where, mib);
         const bool part = strcmp(mib, "0.07") == 0 || strcmp(mib, "0.2") == 0;
         const bool none = strcmp(mib, "0.000001") == 0;
+        if (!none) {
+            CHECK(log_text.find("the CPU side skipped in") != std::string::npos, "%s, %s MiB: the share of the skipped CPU sides", where, mib);
+        }
+        if (strcmp(mib, "4") == 0) {
+            CHECK(log_text.find("CPU side none (every expert cached)") != std::string::npos, "%s: every expert cached: the device only", where);
+        }
         if (part) {
             // the window lines, and swaps queued (window 2, one swap per layer and window)
             CHECK(count_of(log_text, "expert cache: window ") >= 5, "%s, %s MiB: the window lines", where, mib);
@@ -477,9 +489,10 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
                 "%s, %s MiB: the cache was sized", where, mib);
         }
         CHECK(count_of(log_text, "summary:") >= 2, "%s, %s MiB: a report per request", where, mib);
-        if (gpu && !none) {
+        if (gpu && part) {
             CHECK(log_text.find("did not overlap") == std::string::npos, "%s, %s MiB: the two sides overlapped", where, mib);
             CHECK(log_text.find("per token: CPU") != std::string::npos, "%s, %s MiB: the timed tokens per layer", where, mib);
+            CHECK(log_text.find("a token, every split on its own:") != std::string::npos, "%s, %s MiB: the time of a token", where, mib);
         }
     }
 
@@ -504,6 +517,9 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         CHECK(d <= tol_rs, "%s, resized between requests: the logits differ by %.3g > %.3g", where, d, tol_rs);
         CHECK(n_down >= 4, "%s: the resizes between the requests (%d)", where, n_down);
         CHECK(log_text.find("MiB copied on the device") != std::string::npos, "%s: the resize lines", where);
+        if (gpu) { // with the CPU as the device the whole graph is one split: its statistics are not kept
+            CHECK(log_text.find("prompt: the mixed path, hit") != std::string::npos, "%s: the prompt's large batches on the mixed path", where);
+        }
     }
 
     // a filled cache gives room to the KV (dynamic, a fixed budget of 1 MiB): the experts it keeps are copied on the device
@@ -530,6 +546,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     // the statistics: saved at exit, read by the next load
     set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
     set_env("LLAMA_EXPERT_CACHE_DIR", dir.c_str());
+    set_env("LLAMA_EXPERT_CACHE_DECAY", "1"); // the counters are the counts
     std::vector<float> got;
     log_text.clear();
     CHECK(run(path, gpu, got), "%s: the run with statistics", where);
@@ -551,11 +568,20 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         const int n_win = count_of(log_text, "expert cache: window ");
         CHECK((int) w == n_win && st.size() == (size_t) n_layer, "%s: %llu windows saved, %d logged, %zu layers", where,
             (unsigned long long) w, n_win, st.size());
+        // the device counts: every layer, the experts per token times the generated tokens (12 + 9)
+        for (const auto & [il, c] : st) {
+            double sum = 0;
+            for (double v : c) {
+                sum += v;
+            }
+            CHECK(std::fabs(sum - n_expert_used*21.0) < 1e-6, "%s: layer %d counts %g selections, want %d", where, il, sum, n_expert_used*21);
+        }
     }
     log_text.clear();
     got.clear();
     CHECK(run(path, gpu, got), "%s: the run that loads the statistics", where);
     CHECK(log_text.find("(loaded, ") != std::string::npos, "%s: the statistics loaded", where);
+    set_env("LLAMA_EXPERT_CACHE_DECAY", "0.5");
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);

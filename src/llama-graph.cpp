@@ -2676,28 +2676,41 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_out = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps, up_exps_b, gate_exps_b, gate_up_exps_b, down_exps_b,
             selected_experts, selected_experts, slots, weights, "ffn_moe_");
     } else {
-        // mixed path (expert cache, docs/DECISIONS.md 72): the cached experts on the device, the others on the CPU at the same
-        // time (the scheduler queues the device split before the CPU computes), the two sums added at the end of the layer
-        const int64_t n_ids = selected_experts->ne[0]*n_tokens;
+        // mixed path (expert cache, docs/DECISIONS.md 72, 74): the cached experts on the device, the others on the CPU at the same
+        // time (the scheduler queues the device split before the CPU computes), the two sums added at the end of the layer; a
+        // layer with every expert cached runs on the device only, and a CPU side with no expert to compute is skipped
+        const int64_t n_used = selected_experts->ne[0];
+        const int64_t n_ids  = n_used*n_tokens;
+        const bool    all    = ec->k >= ec->n_expert;
         ggml_tensor * ids    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
         ggml_tensor * ids_1d = ggml_reshape_1d(ctx0, ids, n_ids);
         // the CPU side skips the cached experts (-1), the device side reads the slots and masks the uncached ones (weight 0)
-        ggml_tensor * ids_cpu = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ec->cpu_id, ids_1d), selected_experts->ne[0], n_tokens);
-        cb(ids_cpu, "ffn_moe_ids_cpu", il);
+        ggml_tensor * ids_cpu = nullptr;
+        if (!all) {
+            ids_cpu = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ec->cpu_id, ids_1d), n_used, n_tokens);
+            cb(ids_cpu, "ffn_moe_ids_cpu", il);
+        }
         ggml_tensor * ids_dev = nullptr;
         ggml_tensor * w_dev   = nullptr;
         if (ec->k > 0) {
-            ids_dev = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ec->slot_of, ids_1d), selected_experts->ne[0], n_tokens);
+            ids_dev = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ec->slot_of, ids_1d), n_used, n_tokens);
             cb(ids_dev, "ffn_moe_ids_dev", il);
-            ggml_tensor * mask = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ec->mask, ids_1d), 1, selected_experts->ne[0], n_tokens);
-            w_dev = ggml_mul(ctx0, weights, mask);
-            cb(w_dev, "ffn_moe_weights_dev", il);
-        }
-        // the lookups and the input before either side, with the router
-        for (ggml_tensor * t : { cur, ids, ids_cpu, ids_dev, w_dev }) {
-            if (t) {
-                ggml_build_forward_expand(gf, t);
+            if (all) {
+                w_dev = weights;
+            } else {
+                ggml_tensor * mask = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, ec->mask, ids_1d), 1, n_used, n_tokens);
+                w_dev = ggml_mul(ctx0, weights, mask);
+                cb(w_dev, "ffn_moe_weights_dev", il);
             }
+        }
+        // the count of the selections, in generation only (one token per sequence), on the device: the column sums of the
+        // one-hot rows of the selected experts added to the layer's counter (read once a window)
+        ggml_tensor * cnt = nullptr;
+        if (ec->cnt && ec->onehot && (int64_t) ubatch.n_tokens <= std::max<int64_t>(1, ubatch.n_seqs_unq)) {
+            ggml_tensor * oh = ggml_get_rows(ctx0, ec->onehot, ids_1d);                     // [n_expert, n_ids]
+            ggml_tensor * cs = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, oh))); // [1, n_expert]
+            cnt = ggml_cpy(ctx0, ggml_add(ctx0, ec->cnt, cs), ec->cnt);
+            cb(cnt, "ffn_moe_count", il);
         }
         auto pick = [](const std::map<const ggml_tensor *, ggml_tensor *> & m, ggml_tensor * t) -> ggml_tensor * {
             if (t == nullptr) {
@@ -2716,24 +2729,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             }
         };
-
-        // the CPU side: the model's expert weights (repacked), the host instances of the per-expert tensors, and the count
-        const int n_cpu0 = ggml_graph_n_nodes(gf);
-        ggml_tensor * out_cpu = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps,
-            pick(ec->host, up_exps_b), pick(ec->host, gate_exps_b), pick(ec->host, gate_up_exps_b), pick(ec->host, down_exps_b),
-            ids_cpu, ids_cpu, nullptr, weights, "ffn_moe_cpu_");
-        // the count of the selections (and of the cache hits) in generation only: one token per sequence
-        if (n_tokens <= std::max<int64_t>(1, ubatch.n_seqs_unq)) {
-            ggml_tensor * cnt = ggml_map_custom2(ctx0, ids, ids_cpu, llama_expert_cache::count_fn(), 1, ec->count_ud);
-            cb(cnt, "ffn_moe_count", il);
-            ggml_build_forward_expand(gf, cnt);
+        // the lookups, the count and the input before either side, with the router, on the device
+        const int n_look0 = ggml_graph_n_nodes(gf);
+        for (ggml_tensor * t : { cur, ids, ids_cpu, ids_dev, w_dev, cnt }) {
+            if (t) {
+                ggml_build_forward_expand(gf, t);
+            }
         }
-        ggml_build_forward_expand(gf, out_cpu);
-        set_backend(n_cpu0, backend_cpu);
-        moe_out = out_cpu;
+        if (ec->backend) {
+            set_backend(n_look0, ec->backend);
+        }
 
-        if (ec->k > 0) {
-            // the device side: the banks, the device instances of the per-expert tensors (indexed by the expert id)
+        auto device_side = [&]() -> ggml_tensor * {
+            // the banks, the device instances of the per-expert tensors (indexed by the expert id)
             const int n_dev0 = ggml_graph_n_nodes(gf);
             ggml_tensor * out_dev = experts_sum(cur,
                 pick(ec->bank, up_exps), pick(ec->bank, gate_exps), pick(ec->bank, gate_up_exps), pick(ec->bank, down_exps),
@@ -2741,11 +2749,42 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ids_dev, ids, nullptr, w_dev, "ffn_moe_dev_", true);
             ggml_build_forward_expand(gf, out_dev);
             set_backend(n_dev0, ec->backend);
+            return out_dev;
+        };
+        auto cpu_side = [&]() -> ggml_tensor * {
+            // the model's expert weights (repacked), the host instances of the per-expert tensors; the skip callback of the
+            // context finds the result by its name and zeroes it when no selection is on the CPU
+            const int n_cpu0 = ggml_graph_n_nodes(gf);
+            ggml_tensor * out_cpu = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps,
+                pick(ec->host, up_exps_b), pick(ec->host, gate_exps_b), pick(ec->host, gate_up_exps_b), pick(ec->host, down_exps_b),
+                ids_cpu, ids_cpu, nullptr, weights, "ffn_moe_cpu_");
+            if (out_cpu->view_src != nullptr || !ggml_is_contiguous(out_cpu)) {
+                out_cpu = ggml_cont(ctx0, out_cpu);
+            }
+            cb(out_cpu, "ffn_moe_cpu_out", il);
+            ggml_build_forward_expand(gf, out_cpu);
+            set_backend(n_cpu0, backend_cpu);
+            return out_cpu;
+        };
 
+        if (all) {
+            // every expert cached: the device only, no split of the CPU
+            moe_out = device_side();
+        } else if (ec->k == 0) {
+            moe_out = cpu_side();
+        } else if (ecache->overlap()) {
+            ggml_tensor * out_cpu = cpu_side();
+            ggml_tensor * out_dev = device_side();
             // the sum in a split of its own: the device side is queued before the CPU side computes, the add needs both
             moe_out = ggml_add(ctx0, out_dev, out_cpu);
             ggml_backend_sched_set_tensor_backend(sched, moe_out, ec->backend);
             ggml_backend_sched_split_before(sched, moe_out);
+        } else {
+            // no overlap (LLAMA_EXPERT_CACHE_OVERLAP=0): the device side with the router, then the CPU side; one split less
+            ggml_tensor * out_dev = device_side();
+            ggml_tensor * out_cpu = cpu_side();
+            moe_out = ggml_add(ctx0, out_dev, out_cpu);
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, ec->backend);
         }
     }
 

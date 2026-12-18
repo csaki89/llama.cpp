@@ -34,6 +34,9 @@ llama_expert_cache_params llama_expert_cache_params::from_env() {
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_MAX_MIB")) { p.max_bytes = (size_t) std::max(0.0, atof(v)*1048576.0); }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_LOG"))    { p.log_every = std::max(0, atoi(v)); }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_STEP_MIB")) { p.step_bytes = (size_t) std::max(0.0, atof(v)*1048576.0); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_OVERLAP"))  { p.overlap  = strcmp(v, "0") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL"))  { p.prefill  = strcmp(v, "0") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT")) { p.prefill_min_hit = (float) atof(v); }
     return p;
 }
 
@@ -57,7 +60,7 @@ static size_t ec_gran() {
     }
     return g;
 }
-static constexpr int    EC_MIN_DROP = 8;          // a layer that shrinks drops at least this many slots
+static constexpr int    EC_MIN_DROP = 8;          // a layer that shrinks drops at most this many slots at a time
 
 // n experts (slots) of a [ne0, ne1, n_expert] tensor from slot s on, as a tensor of its own layout (for the copies)
 static ggml_tensor ec_slots_view(const ggml_tensor * t, int64_t s, int64_t n) {
@@ -142,9 +145,9 @@ struct llama_expert_cache::impl {
         // since the last report
         uint64_t r_total = 0, r_hit = 0, r_swaps = 0, r_swap_bytes = 0, r_timed = 0;
         double   r_cpu_us = 0, r_gpu_us = 0, r_copy_us = 0;
-        uint64_t r_idle = 0;        // timed tokens whose CPU side had no expert (every selection cached)
-        double   r_idle_us = 0;     // their CPU side time: the cost of a CPU side with nothing to do
-        uint64_t last_cpu_sel = 0;  // the CPU selections of the last ubatch (the counting op)
+        uint64_t r_cpu_runs = 0, r_cpu_skips = 0;       // generation: the CPU side computed / skipped (every selection cached)
+        uint64_t r_pp_sel = 0, r_pp_cpu = 0;            // prompt (the mixed path): selections, those on the CPU
+        uint64_t r_timed_skips = 0;
         uint64_t t_total = 0, t_hit = 0, t_swaps = 0; // since the start (exit line)
 
         llama_expert_cache_layer g;
@@ -182,8 +185,13 @@ struct llama_expert_cache::impl {
     uint64_t n_windows = 0;      // closed in this process
     uint64_t n_windows_loaded = 0;
     uint64_t r_tokens = 0, r_windows = 0;
-    bool timing_next = true;
-    int  g_splits = 0, g_pairs = 0; // the last timed generation graph: its splits and its overlapped pairs     // the next generated ubatch is timed (the first of a request, then every few windows)
+    bool timing_next = true;   // the next generated ubatch is timed (the first of a request, then every few windows)
+    bool prefill_on  = false;  // large batches on the mixed path now (the counters' expected hit share)
+    double exp_hit   = 0.0;
+    ggml_backend_sched_breakdown bd = {};
+    int64_t bd_wall_us = 0, tok_wall_us = 0;
+    int64_t pair_cpu_us = 0, pair_dev_us = 0, pair_copy_us = 0; // the pairs of the timed token, over the layers
+    int  g_splits = 0, g_pairs = 0; // the last timed generation graph: its splits and its overlapped pairs
     int64_t t_last_save = 0;
     bool stats_loaded = false;
     std::string stats_path;
@@ -376,7 +384,7 @@ struct llama_expert_cache::impl {
             std::fill(L.pending.begin(), L.pending.end(), -1);
             L.g.bank.clear();
             L.g.dev.clear();
-            L.g.slot_of = L.g.mask = L.g.cpu_id = nullptr;
+            L.g.slot_of = L.g.mask = L.g.cpu_id = L.g.cnt = L.g.onehot = nullptr;
             L.g.k = 0;
         }
         swaps_pending = false;
@@ -391,9 +399,9 @@ struct llama_expert_cache::impl {
 
     // the tables and the device copies of the per-expert tensors that are in host memory, the copy stream
     bool restore_tables() {
-        size_t n = 0;
+        size_t n = 1;
         for (int il : cached_il) {
-            n += 3 + layers[il].pe.size();
+            n += 4 + layers[il].pe.size();
         }
         ggml_init_params ip = { n*ggml_tensor_overhead(), nullptr, true };
         tctx.reset(ggml_init(ip));
@@ -406,6 +414,9 @@ struct llama_expert_cache::impl {
             ggml_format_name(L.g.slot_of, "ecache.slot_of-%d", il);
             ggml_format_name(L.g.mask,    "ecache.mask-%d", il);
             ggml_format_name(L.g.cpu_id,  "ecache.cpu_id-%d", il);
+            L.g.cnt = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, 1, L.n_expert);
+            ggml_format_name(L.g.cnt, "ecache.cnt-%d", il);
+            L.g.n_expert = L.n_expert;
             L.g.dev.clear();
             for (ggml_tensor * t : L.pe) {
                 if (ec_on_dev(t, dev)) {
@@ -415,13 +426,22 @@ struct llama_expert_cache::impl {
                 ggml_format_name(d, "%s.ecache_dev", t->name);
                 L.g.dev[t] = d;
             }
-            L.g.count_ud = &L;
             L.g.backend  = dev_backend;
         }
+        const int ne = layers[cached_il[0]].n_expert;
+        ggml_tensor * onehot = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, ne, ne);
+        ggml_set_name(onehot, "ecache.onehot");
         tbuf.reset(ggml_backend_alloc_ctx_tensors_from_buft(tctx.get(), dev_buft));
         if (!tbuf) {
             tctx.reset();
             return false;
+        }
+        {
+            std::vector<float> id((size_t) ne*ne, 0.0f);
+            for (int e = 0; e < ne; ++e) {
+                id[(size_t) e*ne + e] = 1.0f;
+            }
+            ggml_backend_tensor_set(onehot, id.data(), 0, ggml_nbytes(onehot));
         }
         ggml_backend_buffer_set_label(tbuf.get(), "expert cache tables");
         // as weights: the lookups run on the device
@@ -432,6 +452,9 @@ struct llama_expert_cache::impl {
                 const ggml_tensor * s = L.g.host.count(t) ? L.g.host.at(t) : t;
                 ggml_backend_tensor_set(d, s->data, 0, ggml_nbytes(t));
             }
+            L.g.onehot = L.n_expert == ne ? onehot : nullptr;
+            std::vector<float> zero(L.n_expert, 0.0f);
+            ggml_backend_tensor_set(L.g.cnt, zero.data(), 0, ggml_nbytes(L.g.cnt));
             L.tables_dirty = true;
             write_tables(L, false);
         }
@@ -573,7 +596,9 @@ struct llama_expert_cache::impl {
         }
         auto lbytes = [&](int il, int k) { return layers[il].ok ? layer_bank_bytes(layers[il], k) : (size_t) 0; };
         const bool grow = target >= bytes();
-        std::vector<int> nk = llama_ec::adjust(vals, eb, lbytes, cur, target, grow ? 1 : EC_MIN_DROP);
+        // a layer that shrinks gives a sixteenth of its experts at least (1..8): fewer layers reallocated
+        const int min_drop = std::max(1, std::min(EC_MIN_DROP, layers[cached_il[0]].n_expert/16));
+        std::vector<int> nk = llama_ec::adjust(vals, eb, lbytes, cur, target, grow ? 1 : min_drop);
         if (grow) {
             // a layer that grows has its old and its new buffer at once while the kept experts are copied: the largest one
             // is booked too (a shrink frees first, it needs no more)
@@ -606,6 +631,7 @@ struct llama_expert_cache::impl {
         }
         if (n_changed > 0) {
             gen++;
+            update_prefill();
             int kmin = INT32_MAX, kmax = 0, slots = 0;
             for (int il : cached_il) {
                 kmin = std::min(kmin, layers[il].k);
@@ -704,8 +730,64 @@ struct llama_expert_cache::impl {
         return true;
     }
 
+    // the device counters into the window (a wait for the device: once a window, and at a report), zeroed again; the hit
+    // share from the experts cached during the window (an upload in flight is not cached yet)
+    void read_counts() {
+        if (released) {
+            return;
+        }
+        ggml_backend_synchronize(dev_backend);
+        std::vector<float> v;
+        for (int il : cached_il) {
+            layer & L = layers[il];
+            if (!L.g.cnt) {
+                continue;
+            }
+            v.resize(L.n_expert);
+            ggml_backend_tensor_get(L.g.cnt, v.data(), 0, ggml_nbytes(L.g.cnt));
+            bool any = false;
+            for (int e = 0; e < L.n_expert; ++e) {
+                const uint32_t n = (uint32_t) (v[e] + 0.5f);
+                if (n == 0) {
+                    continue;
+                }
+                any = true;
+                L.win_sel[e] += n;
+                L.win_total  += n;
+                L.win_hit    += L.expert_slot[e] >= 0 ? n : 0;
+            }
+            if (any) {
+                std::fill(v.begin(), v.end(), 0.0f);
+                ggml_backend_tensor_set(L.g.cnt, v.data(), 0, ggml_nbytes(L.g.cnt));
+            }
+        }
+    }
+
+    // the counters' expected hit share (the cached experts' part of all), and the prompt's mixed path by it
+    bool update_prefill() {
+        double hit = 0, all = 0;
+        for (int il : cached_il) {
+            const layer & L = layers[il];
+            for (int e = 0; e < L.n_expert; ++e) {
+                all += L.c[e];
+                hit += L.expert_slot[e] >= 0 || L.pending[e] >= 0 ? L.c[e] : 0;
+            }
+        }
+        exp_hit = all > 0 ? hit/all : 0.0;
+        const bool on = params.prefill && !released && bytes() > 0 && exp_hit >= params.prefill_min_hit;
+        if (on != prefill_on) {
+            prefill_on = on;
+            gen++; // another graph for the large batches
+            LLAMA_LOG_INFO("%s: expert cache: the prompt's large batches take the %s (expected hit share %.1f%%, the limit %.0f%%)\n", __func__,
+                on ? "mixed path, the cached experts from the banks" : "old path (op offload)", 100.0*exp_hit, 100.0*params.prefill_min_hit);
+            return true;
+        }
+        return false;
+    }
+
     // the end of a window: decay, the swaps for the next one, the log line
     bool close_window() {
+        read_counts();
         n_windows++;
         r_windows++;
         bool changed = false;
@@ -817,28 +899,6 @@ struct llama_expert_cache::impl {
     }
 
     // the counting op of a layer, on the CPU side of the mixed path: a = the selected experts, b = their CPU ids (-1 = cached)
-    static void count(ggml_tensor * dst, const ggml_tensor * a, const ggml_tensor * b, int ith, int nth, void * ud) {
-        GGML_UNUSED(dst);
-        GGML_UNUSED(nth);
-        if (ith != 0) {
-            return;
-        }
-        auto * L = (layer *) ud;
-        const int64_t n = ggml_nelements(a);
-        const int32_t * ids = (const int32_t *) a->data;
-        const int32_t * cpu = (const int32_t *) b->data;
-        L->last_cpu_sel = 0;
-        for (int64_t i = 0; i < n; ++i) {
-            L->last_cpu_sel += cpu[i] != -1;
-            const int32_t e = ids[i];
-            if (e >= 0 && e < L->n_expert) {
-                L->win_sel[e]++;
-            }
-            L->win_total++;
-            L->win_hit += cpu[i] == -1;
-        }
-    }
-
     // statistics file (llama_ec::stats_write): the decayed counters of every cached layer
     void stats_load() {
         if (params.dir.empty() || model_id.empty()) {
@@ -878,9 +938,15 @@ struct llama_expert_cache::impl {
             return;
         }
         t_last_save = ec_now_ms();
+        read_counts(); // the open window's counts on the device
         std::map<int, std::vector<double>> st;
         for (int il : cached_il) {
-            st[il] = layers[il].c;
+            // the counters with the open window added (not decayed yet: nothing is lost at a park or the exit)
+            std::vector<double> c = layers[il].c;
+            for (size_t e = 0; e < c.size() && e < layers[il].win_sel.size(); ++e) {
+                c[e] += layers[il].win_sel[e];
+            }
+            st[il] = std::move(c);
         }
         const std::string text = llama_ec::stats_write(n_windows_loaded + n_windows, (int) layers.size(), layers[cached_il[0]].n_expert, st);
         const std::string tmp = stats_path + ".tmp";
@@ -928,7 +994,11 @@ int64_t llama_expert_cache::max_batch() {
 }
 
 const llama_expert_cache_layer * llama_expert_cache::graph_layer(int il, int64_t n_tokens) const {
-    if (pimpl->released || il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok || n_tokens > max_batch() || n_tokens <= 0) {
+    if (pimpl->released || il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok || n_tokens <= 0) {
+        return nullptr;
+    }
+    // a large batch (the prompt) only while the counters expect enough hits (else the op offload of the old path)
+    if (n_tokens > max_batch() && !pimpl->prefill_on) {
         return nullptr;
     }
     return &pimpl->layers[il].g;
@@ -954,7 +1024,17 @@ ggml_backend_dev_t llama_expert_cache::device() const { return pimpl->dev; }
 
 size_t llama_expert_cache::step() const { return pimpl->params.step_bytes; }
 
-ggml_custom2_op_t llama_expert_cache::count_fn() { return impl::count; }
+bool llama_expert_cache::overlap() const { return pimpl->params.overlap; }
+
+bool llama_expert_cache::has_mixed() const {
+    for (int il : pimpl->cached_il) {
+        const auto & L = pimpl->layers[il];
+        if (L.k > 0 && L.k < L.n_expert) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void llama_expert_cache::warn_once(int il, const char * why) const {
     auto & w = pimpl->warned;
@@ -1001,8 +1081,9 @@ bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
     if (pimpl->win_tokens < pimpl->params.window) {
         return false;
     }
-    const bool changed = pimpl->close_window();
+    bool changed = pimpl->close_window();
     pimpl->win_tokens = 0;
+    changed = pimpl->update_prefill() || changed;
     return changed;
 }
 
@@ -1015,19 +1096,45 @@ void llama_expert_cache::set_graph_info(int n_splits, int n_pairs) {
     pimpl->g_pairs  = n_pairs;
 }
 
-void llama_expert_cache::add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us) {
+void llama_expert_cache::add_timing(int il, int64_t cpu_us, int64_t gpu_us, int64_t copy_us, bool skipped) {
     if (il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok) {
         return;
     }
     auto & L = pimpl->layers[il];
     L.r_timed++;
+    L.r_timed_skips += skipped;
     L.r_cpu_us  += cpu_us;
-    if (L.last_cpu_sel == 0) {
-        L.r_idle++;
-        L.r_idle_us += cpu_us;
-    }
     L.r_gpu_us  += gpu_us > 0 ? gpu_us : 0;
     L.r_copy_us += copy_us;
+    pimpl->pair_cpu_us  += cpu_us;
+    pimpl->pair_dev_us  += gpu_us > 0 ? gpu_us : 0;
+    pimpl->pair_copy_us += copy_us;
+}
+
+void llama_expert_cache::note_cpu_side(int il, bool generation, int64_t n_sel, int64_t n_cpu) {
+    if (il < 0 || il >= (int) pimpl->layers.size() || !pimpl->layers[il].ok) {
+        return;
+    }
+    auto & L = pimpl->layers[il];
+    if (generation) {
+        (n_cpu == 0 ? L.r_cpu_skips : L.r_cpu_runs)++;
+    } else {
+        L.r_pp_sel += n_sel;
+        L.r_pp_cpu += n_cpu;
+    }
+}
+
+void llama_expert_cache::set_breakdown(const ggml_backend_sched_breakdown & bd, int64_t wall_us) {
+    pimpl->bd = bd;
+    pimpl->bd_wall_us = wall_us;
+}
+
+void llama_expert_cache::timed_begin() {
+    pimpl->pair_cpu_us = pimpl->pair_dev_us = pimpl->pair_copy_us = 0;
+}
+
+void llama_expert_cache::set_token_wall(int64_t wall_us) {
+    pimpl->tok_wall_us = wall_us;
 }
 
 int64_t llama_expert_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
@@ -1072,45 +1179,55 @@ void llama_expert_cache::report(int slot, int task) {
     if (P.cached_il.empty() || P.r_tokens == 0) {
         return;
     }
-    uint64_t tot = 0, hit = 0, sw = 0, swb = 0;
-    double cpu = 0, gpu = 0, cpy = 0, idle = 0;
-    uint64_t timed = 0, n_idle = 0, idle_layers = 0;
+    P.read_counts(); // the window still open
+    uint64_t tot = 0, hit = 0, sw = 0, swb = 0, runs = 0, skips = 0, pp_sel = 0, pp_cpu = 0;
+    double cpu = 0, gpu = 0, cpy = 0;
+    uint64_t timed = 0;
     for (int il : P.cached_il) {
         auto & L = P.layers[il];
-        // the window still open counts here too
         const uint64_t lt = L.r_total + L.win_total, lh = L.r_hit + L.win_hit;
         tot += lt; hit += lh; sw += L.r_swaps; swb += L.r_swap_bytes;
+        runs += L.r_cpu_runs; skips += L.r_cpu_skips; pp_sel += L.r_pp_sel; pp_cpu += L.r_pp_cpu;
         if (L.r_timed > 0) {
             cpu += L.r_cpu_us / L.r_timed; gpu += L.r_gpu_us / L.r_timed; cpy += L.r_copy_us / L.r_timed;
             timed = std::max(timed, L.r_timed);
         }
-        if (L.r_idle > 0) {
-            idle += L.r_idle_us / L.r_idle;
-            n_idle += L.r_idle;
-            idle_layers++;
-        }
-        LLAMA_LOG_INFO("expert_cache: slot %d, task %d: layer %d: %d slots, hit %.1f%% of %llu, %llu swaps (%.1f MiB)%s%s\n", slot, task, il,
-            L.k, lt ? 100.0*lh/lt : 0.0, (unsigned long long) lt, (unsigned long long) L.r_swaps, L.r_swap_bytes / 1048576.0,
-            L.r_timed ? format(", per token: CPU %.3f ms, device %.3f ms, sync %.3f ms (%llu timed)", L.r_cpu_us / L.r_timed / 1000.0,
-                L.r_gpu_us / L.r_timed / 1000.0, L.r_copy_us / L.r_timed / 1000.0, (unsigned long long) L.r_timed).c_str() : "",
-            L.r_idle ? format(", CPU side with no expert to compute %.3f ms (%llu tokens)", L.r_idle_us / L.r_idle / 1000.0,
-                (unsigned long long) L.r_idle).c_str() : "");
-        L.r_total = L.r_hit = L.r_swaps = L.r_swap_bytes = L.r_timed = 0;
+        const uint64_t ls = L.r_cpu_runs + L.r_cpu_skips;
+        LLAMA_LOG_INFO("expert_cache: slot %d, task %d: layer %d: %d slots, hit %.1f%% of %llu, %llu swaps (%.1f MiB), CPU side %s%s\n",
+            slot, task, il, L.k, lt ? 100.0*lh/lt : 0.0, (unsigned long long) lt, (unsigned long long) L.r_swaps, L.r_swap_bytes / 1048576.0,
+            L.k >= L.n_expert ? "none (every expert cached)" : ls ? format("skipped in %.0f%% of the tokens", 100.0*L.r_cpu_skips/ls).c_str() : "-",
+            L.r_timed ? format(", per token: CPU %.3f ms, device %.3f ms, readback %.3f ms (%llu timed)", L.r_cpu_us / L.r_timed / 1000.0,
+                L.r_gpu_us / L.r_timed / 1000.0, L.r_copy_us / L.r_timed / 1000.0, (unsigned long long) L.r_timed).c_str() : "");
+        L.r_total = L.r_hit = L.r_swaps = L.r_swap_bytes = L.r_timed = L.r_timed_skips = 0;
         L.r_cpu_us = L.r_gpu_us = L.r_copy_us = 0;
-        L.r_idle = 0;
-        L.r_idle_us = 0;
+        L.r_cpu_runs = L.r_cpu_skips = L.r_pp_sel = L.r_pp_cpu = 0;
         L.t_total += L.win_total; L.t_hit += L.win_hit;
-        L.win_total = L.win_hit = 0; // the open window's counters are kept (win_sel), its hit share is reported here
+        L.win_total = L.win_hit = 0; // the open window's counts stay in win_sel for its decay, its hit share is reported here
     }
     LLAMA_LOG_INFO("expert_cache: slot %d, task %d: summary: %llu tokens in %llu windows, hit %.1f%% of %llu selections, %llu swaps (%.1f MiB), "
-        "cache %.0f MiB%s\n", slot, task, (unsigned long long) P.r_tokens, (unsigned long long) P.r_windows, tot ? 100.0*hit/tot : 0.0,
-        (unsigned long long) tot, (unsigned long long) sw, swb / 1048576.0, P.bytes() / 1048576.0,
-        timed ? format(", per token over the layers: CPU %.2f ms, device %.2f ms, sync %.2f ms; the graph of a token: %d splits, %d device/CPU "
-            "pairs overlapped (timed: one side after the other)%s", cpu / 1000.0, gpu / 1000.0, cpy / 1000.0, P.g_splits, P.g_pairs,
-            idle_layers ? format("; a CPU side with no expert to compute: %.3f ms per layer (%llu layer tokens)", idle / idle_layers / 1000.0,
-                (unsigned long long) n_idle).c_str() : "").c_str() : "");
+        "cache %.0f MiB; the CPU side skipped in %.1f%% of the mixed layer tokens (%llu of %llu); prompt: %s\n", slot, task,
+        (unsigned long long) P.r_tokens, (unsigned long long) P.r_windows, tot ? 100.0*hit/tot : 0.0, (unsigned long long) tot,
+        (unsigned long long) sw, swb / 1048576.0, P.bytes() / 1048576.0, runs + skips ? 100.0*skips/(runs + skips) : 0.0,
+        (unsigned long long) skips, (unsigned long long) (runs + skips),
+        pp_sel ? format("the mixed path, hit %.1f%% of %llu selections", 100.0*(pp_sel - pp_cpu)/pp_sel, (unsigned long long) pp_sel).c_str() :
+            (P.prefill_on ? "the mixed path" : format("the old path (expected hit %.1f%%)", 100.0*P.exp_hit).c_str()));
+    if (timed) {
+        // the timed token (each split on its own, synchronously): where its time goes
+        const auto & bd = P.bd;
+        const double wall = P.bd_wall_us / 1000.0;
+        const double pairs = (P.pair_cpu_us + P.pair_dev_us + P.pair_copy_us) / 1000.0;
+        const double other = (bd.dev_us + bd.dev_copy_us + bd.cpu_us + bd.cpu_copy_us) / 1000.0;
+        LLAMA_LOG_INFO("expert_cache: slot %d, task %d: a token, every split on its own: %.2f ms = the MoE pairs %.2f ms (CPU %.2f, device %.2f, "
+            "readback %.2f) + the device splits outside the pairs %.2f ms in %d splits (attention, the rest of the layers, the sums; %.3f ms "
+            "per split) + their input copies %.2f ms + CPU splits outside the pairs %.2f ms in %d + the rest %.2f ms (the host side between "
+            "the splits); %d splits, %d pairs; an overlapped token: %.2f ms\n", slot, task, wall, pairs, P.pair_cpu_us / 1000.0,
+            P.pair_dev_us / 1000.0, P.pair_copy_us / 1000.0, bd.dev_us / 1000.0, bd.n_dev, bd.n_dev ? bd.dev_us / 1000.0 / bd.n_dev : 0.0,
+            bd.dev_copy_us / 1000.0, (bd.cpu_us + bd.cpu_copy_us) / 1000.0, bd.n_cpu, std::max(0.0, wall - pairs - other), P.g_splits,
+            P.g_pairs, P.tok_wall_us / 1000.0);
+    }
     P.r_tokens = P.r_windows = 0;
     P.timing_next = true; // the first generated token of the next request
+    P.pair_cpu_us = P.pair_dev_us = P.pair_copy_us = 0;
 }
 
 void llama_expert_cache::save(const char * why) {

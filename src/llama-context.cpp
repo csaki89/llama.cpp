@@ -1077,8 +1077,10 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-    // the mixed MoE layers: the device side is queued before the CPU side computes (docs/DECISIONS.md 72)
+    // the mixed MoE layers: the device side is queued before the CPU side computes (docs/DECISIONS.md 72); a CPU side with
+    // nothing to compute is skipped (docs/DECISIONS.md 74)
     ggml_backend_sched_set_overlap(sched.get(), ecache != nullptr, false);
+    ggml_backend_sched_set_skip_callback(sched.get(), ecache ? sched_skip_cpu : nullptr, this);
 }
 
 bool llama_context::zones_reserve(uint32_t n_tokens) {
@@ -2871,35 +2873,52 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // the expert cache: one generated token of every few windows is timed per layer (the two sides one after the other)
-    const bool ecache_mixed = ecache && !ecache->released() && !parked && (int64_t) ubatch.n_tokens <= llama_expert_cache::max_batch();
-    const bool ecache_timed = ecache_mixed && moe_stats_gen && ecache->want_timing(); // a generated token
+    const bool ecache_mixed = ecache && !ecache->released() && !parked;
+    const bool ecache_small = ecache_mixed && (int64_t) ubatch.n_tokens <= llama_expert_cache::max_batch();
+    const bool ecache_timed = ecache_small && moe_stats_gen && ecache->want_timing(); // a generated token
+    const bool ecache_wall  = ecache_small && moe_stats_gen && !ecache_timed && ecache_wall_next;
     if (ecache_timed) {
         ggml_backend_sched_set_overlap(sched.get(), true, true);
+        ecache->timed_begin();
     }
+    ecache_ubatch_gen = moe_stats_gen;
 
+    const int64_t t_graph0 = ecache_timed || ecache_wall ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
     }
+    if (ecache_wall) {
+        // an overlapped token as a whole (the wait is the one the logits need anyway)
+        ggml_backend_sched_synchronize(sched.get());
+        ecache->set_token_wall(ggml_time_us() - t_graph0);
+        ecache_wall_next = false;
+    }
 
     if (ecache_mixed) {
         const ggml_backend_sched_overlap_time * ot = nullptr;
         const int n_ot = ggml_backend_sched_get_overlap_times(sched.get(), &ot);
         if (ecache_timed) {
+            ggml_backend_sched_synchronize(sched.get());
+            const int64_t wall = ggml_time_us() - t_graph0;
             ggml_backend_sched_set_overlap(sched.get(), true, false);
             ecache->set_graph_info(ggml_backend_sched_get_n_splits(sched.get()), n_ot);
             for (int i = 0; i < n_ot; ++i) {
                 const char * name = ot[i].cpu_node ? ggml_get_name(ot[i].cpu_node) : "";
                 const char * dash = strrchr(name, '-');
                 if (dash) {
-                    ecache->add_timing(atoi(dash + 1), ot[i].cpu_us, ot[i].dev_us, ot[i].copy_us);
+                    ecache->add_timing(atoi(dash + 1), ot[i].cpu_us, ot[i].dev_us, ot[i].copy_us, ot[i].skipped != 0);
                 }
             }
+            ggml_backend_sched_breakdown bd = {};
+            ggml_backend_sched_get_breakdown(sched.get(), &bd);
+            ecache->set_breakdown(bd, wall);
+            ecache_wall_next = true;
         }
         // the mixed layers ran their two sides one after the other: no silent fallback
-        if (n_ot == 0 && ecache->bytes() > 0 && !profiled && ecache_overlap_warned < 1) {
+        if (ecache_small && ecache->overlap() && ecache->has_mixed() && n_ot == 0 && !profiled && ecache_overlap_warned < 1) {
             ecache_overlap_warned++;
             LLAMA_LOG_WARN("%s: expert cache: the scheduler did not overlap the device and the CPU side of the MoE layers%s\n", __func__,
                 cparams.cb_eval ? " (an eval callback is set: LLAMA_MOE_STATS or LLAMA_MOE_TRACE, measuring mode)" : "");
@@ -4193,7 +4212,10 @@ ggml_status llama_context::graph_compute(
 
     // set the number of threads for all the backends
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
-        set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+        // the expert cache: the CPU side of a mixed generation graph with fewer threads (LLAMA_EXPERT_CACHE_CPU_THREADS, 0: all)
+        static const int ec_threads = getenv("LLAMA_EXPERT_CACHE_CPU_THREADS") ? atoi(getenv("LLAMA_EXPERT_CACHE_CPU_THREADS")) : 0;
+        const int nt = ecache && !batched && ec_threads > 0 && set_n_threads_fn.first == backend_cpu ? std::min(n_threads, ec_threads) : n_threads;
+        set_n_threads_fn.second(set_n_threads_fn.first, nt);
     }
 
     copy_experts.reset();
@@ -4206,6 +4228,74 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+bool llama_context::sched_skip_cpu(ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (!lctx->ecache) {
+        return false;
+    }
+    // the CPU side of a mixed MoE layer: its result (ffn_moe_cpu_out-<il>) and the CPU ids of its selections (-1: cached),
+    // read back by now with the other inputs of the split
+    ggml_tensor * out = nullptr;
+    const ggml_tensor * ids = nullptr;
+    int il = -1;
+    static const char pfx_out[] = "ffn_moe_cpu_out-";
+    static const char pfx_cpu[] = "ffn_moe_cpu_";
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_tensor * t = ggml_graph_node(graph, i);
+        if (strncmp(t->name, pfx_out, sizeof(pfx_out) - 1) == 0) {
+            out = t;
+            il  = atoi(t->name + sizeof(pfx_out) - 1);
+        } else if (!ids && t->op == GGML_OP_MUL_MAT_ID && strncmp(t->name, pfx_cpu, sizeof(pfx_cpu) - 1) == 0) {
+            ids = t->src[2];
+        }
+    }
+    if (!out || !ids || !ids->data || !out->data || !ggml_is_contiguous(ids) || ids->type != GGML_TYPE_I32 ||
+        (ids->buffer && !ggml_backend_buffer_is_host(ids->buffer)) || (out->buffer && !ggml_backend_buffer_is_host(out->buffer))) {
+        return false;
+    }
+    // only a split that is the CPU side and nothing else: every node of it feeds the result (with the CPU as the device, or
+    // without the overlap, a split holds more)
+    {
+        std::set<const ggml_tensor *> in_split;
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            in_split.insert(ggml_graph_node(graph, i));
+        }
+        std::set<const ggml_tensor *> feeds;
+        std::vector<const ggml_tensor *> todo = { out };
+        while (!todo.empty()) {
+            const ggml_tensor * t = todo.back();
+            todo.pop_back();
+            if (!in_split.count(t) || !feeds.insert(t).second) {
+                continue;
+            }
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (t->src[j]) {
+                    todo.push_back(t->src[j]);
+                }
+            }
+            if (t->view_src) {
+                todo.push_back(t->view_src);
+            }
+        }
+        if (feeds.size() != in_split.size()) {
+            return false;
+        }
+    }
+    const int64_t n = ggml_nelements(ids);
+    const int32_t * id = (const int32_t *) ids->data;
+    int64_t n_cpu = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        n_cpu += id[i] != -1;
+    }
+    lctx->ecache->note_cpu_side(il, lctx->ecache_ubatch_gen, n, n_cpu);
+    if (n_cpu > 0) {
+        return false;
+    }
+    // every selection cached: no CPU sum, a zero one goes to the device
+    memset(out->data, 0, ggml_nbytes(out));
+    return true;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

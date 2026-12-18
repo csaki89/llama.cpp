@@ -412,8 +412,22 @@ extern "C" {
         int64_t cpu_us;
         int64_t dev_us;
         int64_t copy_us;
+        int     skipped; // the skip callback skipped the CPU split
     };
     GGML_API int                  ggml_backend_sched_get_overlap_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_overlap_time ** times);
+
+    // overlap: called for a CPU split after its inputs are copied (its device inputs read back); true: the split is not
+    // computed (the callback makes what later splits read of it)
+    typedef bool (*ggml_backend_sched_skip_callback)(struct ggml_cgraph * split_graph, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_skip_callback(ggml_backend_sched_t sched, ggml_backend_sched_skip_callback callback, void * user_data);
+
+    // timed overlap (set_overlap with timed): the splits outside the pairs, each timed synchronously, in the last compute
+    struct ggml_backend_sched_breakdown {
+        int64_t dev_us, dev_copy_us; // device splits: compute, input copies
+        int64_t cpu_us, cpu_copy_us; // CPU splits outside the pairs
+        int     n_dev, n_cpu;
+    };
+    GGML_API void                 ggml_backend_sched_get_breakdown(ggml_backend_sched_t sched, struct ggml_backend_sched_breakdown * out);
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
