@@ -446,6 +446,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PREFILL", "1");
     set_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT", "0"); // the large batches (48 tokens) on the mixed path too
+    set_env("LLAMA_EXPERT_CACHE_EXEC", "stream");      // the stream path where the device has the exchange (the default: split)
 
     // the old path: the cache off, the same placement
     std::vector<float> ref;
@@ -516,6 +517,8 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
                 "%s, %s MiB: generation on the %s path", where, mib, gpu ? "split (Vulkan has no exchange)" : "stream");
             if (!gpu) {
                 CHECK(log_text.find(", the helper ") != std::string::npos, "%s, %s MiB: the helper computed the CPU side", where, mib);
+                CHECK(log_text.find("the stream path's helper computes with ") != std::string::npos &&
+                    log_text.find("(a pool of its own)") != std::string::npos, "%s, %s MiB: the helper's thread pool", where, mib);
                 CHECK(log_text.find("the stream path failed") == std::string::npos, "%s, %s MiB: no wait timed out", where, mib);
             }
         }
@@ -552,18 +555,23 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         }
     }
 
-    // the split path against the stream path (the CPU as the device: the same numbers), LLAMA_EXPERT_CACHE_EXEC=split
+    // the split path, the default, against the stream path (the CPU as the device: the same numbers); a reserve for the
+    // device's other users (LLAMA_EXPERT_CACHE_RESERVE_MIB) on the way
     if (!gpu) {
         set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
-        set_env("LLAMA_EXPERT_CACHE_EXEC", "split");
+        set_env("LLAMA_EXPERT_CACHE_EXEC", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_RESERVE_MIB", "0.01");
         std::vector<float> got_split;
         log_text.clear();
         CHECK(run(path, gpu, got_split), "%s: the split path", where);
         const double d = max_diff(ref, got_split);
-        printf("%s, the split path (LLAMA_EXPERT_CACHE_EXEC=split): max |logit difference| %.3g\n", where, d);
+        printf("%s, the split path (the default): max |logit difference| %.3g\n", where, d);
         CHECK(d <= tol, "%s, the split path: the logits differ by %.3g > %.3g", where, d, tol);
-        CHECK(log_text.find("generation on the split path (LLAMA_EXPERT_CACHE_EXEC=split)") != std::string::npos, "%s: the split path's line", where);
-        set_env("LLAMA_EXPERT_CACHE_EXEC", nullptr);
+        CHECK(log_text.find("generation on the split path (the default; LLAMA_EXPERT_CACHE_EXEC=stream turns the stream path on)") !=
+            std::string::npos, "%s: the split path is the default", where);
+        CHECK(log_text.find("MiB left free for other users of the device") != std::string::npos, "%s: the reserve's line", where);
+        set_env("LLAMA_EXPERT_CACHE_RESERVE_MIB", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_EXEC", "stream");
         set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
     }
 
@@ -621,6 +629,10 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         printf("%s, dynamic KV, the cache shrinks for it: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_dyn);
         CHECK(d <= tol_dyn, "%s, dynamic KV: the logits differ by %.3g > %.3g", where, d, tol_dyn);
         CHECK(log_text.find("the KV or another allocation needs room") != std::string::npos, "%s, dynamic KV: the cache shrank", where);
+        // a shrink while a prompt runs drops whole layers (nothing uploaded again), in generation it trims the layers
+        printf("%s, dynamic KV: %d shrinks by whole layers, %d resizes that reallocate\n", where, count_of(log_text, "layers dropped whole"),
+            count_of(log_text, "layers reallocated"));
+        CHECK(log_text.find("layers dropped whole, 0 MiB uploaded") != std::string::npos, "%s, dynamic KV: a prompt's shrink drops whole layers", where);
         // generation: the compute buffer for small batches only, the large one back for the next prompt
         CHECK(log_text.find("the compute buffer for batches of up to") != std::string::npos, "%s, dynamic KV: the small compute buffer", where);
         set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);

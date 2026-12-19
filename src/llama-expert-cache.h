@@ -31,11 +31,13 @@ struct llama_expert_cache_params {
     bool        overlap   = true;  // LLAMA_EXPERT_CACHE_OVERLAP: the device side in a split of its own, queued before the CPU side
     bool        prefill   = false; // LLAMA_EXPERT_CACHE_PREFILL: large batches take the mixed path too ...
     float       prefill_min_hit = 0.8f; // LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT: ... when the counters' expected hit share is this or more
-    bool        stream    = true;  // LLAMA_EXPERT_CACHE_EXEC: stream (the device runs the token in its queue, a host thread
-                                   // computes the CPU side and the device waits for it in memory) or split (the scheduler's splits)
+    bool        stream    = false; // LLAMA_EXPERT_CACHE_EXEC: split (the scheduler's splits, the default) or stream (the device
+                                   // runs the token in its queue, a host thread computes the CPU side, the device waits in memory)
     bool        prompt_banks = true; // LLAMA_EXPERT_CACHE_PROMPT_BANKS: the old path of the prompt reads the cached experts from
                                      // the banks and uploads the others only (0: copies the cached ones into the upload)
     int         cpu_threads = 0;   // LLAMA_EXPERT_CACHE_CPU_THREADS: the threads of the CPU side in generation (0: the context's)
+    size_t      reserve_bytes = 0; // LLAMA_EXPERT_CACHE_RESERVE_MIB: device memory the cache leaves free for other users of the
+                                   // device, on top of the zones' margin
 
     static llama_expert_cache_params from_env();
     // LLAMA_EXPERT_CACHE: on unless "0" (the old whole-layer placement)
@@ -133,11 +135,13 @@ public:
     size_t table_bytes() const;
     size_t min_step() const;
     size_t step() const; // the hysteresis of the resizes (LLAMA_EXPERT_CACHE_STEP_MIB)
+    size_t reserve() const; // the device memory left free for other users (LLAMA_EXPERT_CACHE_RESERVE_MIB)
     ggml_backend_dev_t device() const;
 
     // resize to at most `target` bytes of banks (the best experts by the counters); the caller synchronized the device;
-    // returns the bytes now
-    size_t resize(size_t target, const char * why);
+    // returns the bytes now. whole: a shrink drops whole layers (the least used per byte), so nothing is uploaded again
+    // (a prompt: its batches upload the experts anyway, only the cache's bytes count there)
+    size_t resize(size_t target, const char * why, bool whole = false);
 
     // park / move: free every device allocation (banks, tables, device biases, the copy backend); restore on a backend
     // (the same device, or the new one after a move), empty banks: the zones grow them again

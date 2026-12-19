@@ -624,6 +624,7 @@ private:
     // the cache; a large batch books and reserves the large one again (LLAMA_EXPERT_CACHE_GEN_BUFFER=0: always the large one)
     bool     gen_small        = false;
     int      gen_small_count  = 0;      // small batches in a row
+    bool     ecache_prompt    = false;  // the batch about to run is large (a prompt): a cache shrink drops whole layers
     size_t   gen_big_bytes    = 0;      // the device compute buffer of the large reservation
     void     ecache_compute_mode(uint32_t n_tokens);
     size_t   zones_device_compute_bytes() const;

@@ -1167,7 +1167,8 @@ int llama_context::zones_put_back() {
         }
         // the K/V of the batch about to run (a request's prompt) first: the cache does not take what it needs right after
         const size_t before = ecache->bytes();
-        const size_t after  = zones_headroom - zones_ecache_keep > 0 ? ecache_fit(zones_headroom - zones_ecache_keep, "the budget allows") : before;
+        const int64_t room  = zones_headroom - zones_ecache_keep - (int64_t) ecache->reserve();
+        const size_t after  = room > 0 ? ecache_fit(room, "the budget allows") : before;
         if (after != before) {
             zones_headroom -= (int64_t) after - (int64_t) before;
             n += after > before ? 1 : 0;
@@ -1294,8 +1295,9 @@ void llama_context::zones_step(uint32_t n_tokens) {
         if (const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB")) { // test aid
             zones_headroom = (int64_t) atoll(env) * 1024 * 1024;
         }
-        LLAMA_LOG_INFO("%s: zones: device memory budget %.0f MiB (free %.0f MiB, margin %.0f MiB)\n", __func__,
-            zones_headroom / 1048576.0, dev_free / 1048576.0, zones_vram_margin / 1048576.0);
+        LLAMA_LOG_INFO("%s: zones: device memory budget %.0f MiB (free %.0f MiB, margin %.0f MiB%s)\n", __func__,
+            zones_headroom / 1048576.0, dev_free / 1048576.0, zones_vram_margin / 1048576.0, ecache && ecache->reserve() > 0 ?
+            format("; the expert cache leaves %.0f MiB more free", ecache->reserve() / 1048576.0).c_str() : "");
     } else if (rule && kv->used_cells() == 0 && kv->get_size() == zones_kv_init && zones_kv_size == zones_kv_init) {
         // at rest (empty KV at the initial size) the budget is measured again: memory taken or freed outside the zones since
         // the first step counts from here on (the multimodal projector is loaded after the warmup run)
@@ -1310,6 +1312,13 @@ void llama_context::zones_step(uint32_t n_tokens) {
     }
     while (rule && zones_headroom < 0 && zones_take(-zones_headroom)) {
         n_off++;
+    }
+    // the expert cache leaves its reserve free for the device's other users (LLAMA_EXPERT_CACHE_RESERVE_MIB): below it the
+    // cache gives memory back
+    if (rule && ecache && !ecache->released() && !parked && ecache->bytes() > 0 && zones_headroom < (int64_t) ecache->reserve()) {
+        const size_t before = ecache->bytes();
+        const size_t after  = ecache_fit(-((int64_t) ecache->reserve() - zones_headroom), "the reserve for the device's other users");
+        zones_headroom += (int64_t) before - (int64_t) after;
     }
 
     const uint32_t size = kv->get_size();
@@ -1723,7 +1732,8 @@ size_t llama_context::ecache_fit(int64_t room, const char * why, bool exact) {
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
     }
-    const size_t now = ecache->resize((size_t) target, why);
+    // a large batch (a prompt): a shrink drops whole layers, nothing is uploaded again (its batches upload the experts anyway)
+    const size_t now = ecache->resize((size_t) target, why, ecache_prompt);
     if (now != cur) {
         gf_res_prev_active = nullptr;
         moe_trace_placement("cache"); // the trace: the counts after this go with the new content
@@ -1744,7 +1754,7 @@ void llama_context::ecache_static_step() {
         const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB");
         real = env ? (int64_t) atoll(env) * 1024 * 1024 - (int64_t) ecache->bytes() : (int64_t) ecache->max_bytes();
     }
-    ecache_fit(real, "the free device memory");
+    ecache_fit(real - (int64_t) ecache->reserve(), "the free device memory");
 }
 
 size_t llama_context::ecache_resize(size_t bytes) {
@@ -3445,6 +3455,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // batch boundary: the zone rule and the debug moves run before this batch is queued (and accounted in the perf stats);
     // first the compute buffer of the expert cache's generation (a large batch books the large one: the zone step makes room)
+    ecache_prompt = ecache && (int64_t) n_tokens_all > llama_expert_cache::max_batch();
     ecache_compute_mode(n_tokens_all);
     zones_step(n_tokens_all);
     zones_t_batch_us = ggml_time_us(); // the idle time before a shrink counts from here
@@ -3476,7 +3487,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // the expert cache takes the room (the generation's smaller compute buffer, docs/DECISIONS.md 75), all of it
             ggml_backend_sched_synchronize(sched.get());
             zones_clamp(true);
-            const int64_t room   = zones_headroom - zones_ecache_keep;
+            const int64_t room   = zones_headroom - zones_ecache_keep - (int64_t) ecache->reserve();
             const size_t  before = ecache->bytes();
             const size_t  after  = room > 0 ? ecache_fit(room, "the generation's compute buffer is smaller", true) : before;
             zones_headroom -= (int64_t) after - (int64_t) before;

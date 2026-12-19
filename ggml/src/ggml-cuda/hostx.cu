@@ -18,7 +18,7 @@ static __device__ __forceinline__ uint64_t hx_now() {
     return wall_clock64();
 }
 static __device__ __forceinline__ void hx_pause() {
-    __builtin_amdgcn_s_sleep(2);
+    __builtin_amdgcn_s_sleep(127); // the longest sleep of one instruction (~8k clocks), the wave gives up its issue slots
 }
 #else
 static __device__ __forceinline__ uint32_t hx_load(const uint32_t * p) {
@@ -38,7 +38,7 @@ static __device__ __forceinline__ uint64_t hx_now() {
 }
 static __device__ __forceinline__ void hx_pause() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    __nanosleep(100);
+    __nanosleep(2000);
 #endif
 }
 #endif
@@ -82,30 +82,35 @@ static __global__ void k_host_send(const hx_send_args a) {
     }
 }
 
-// every block polls the flag on its own (no grid-wide barrier), then copies its part of the result
-static __global__ void k_host_recv(const hx_recv_args a) {
-    __shared__ int ok;
-    if (threadIdx.x == 0) {
-        int r = 0;
-        if (*a.work) {
-            const uint32_t ep = hx_load(a.epoch);
-            const uint64_t t0 = hx_now();
-            for (;;) {
-                if (hx_load(a.flag) == ep) {
-                    r = 1;
-                    break;
-                }
-                if (hx_now() - t0 > a.timeout) {
-                    hx_store(a.err, 1u);
-                    break;
-                }
-                hx_pause();
-            }
-            __threadfence_system();
-        }
-        ok = r;
+// the wait: one wave, one thread polls the flag and sleeps between the reads (the device stays free for other work and
+// other processes); the outcome goes to the send's work word, the copy kernel after it reads that
+static __global__ void k_host_wait(const hx_recv_args a) {
+    if (threadIdx.x != 0) {
+        return;
     }
-    __syncthreads();
+    int r = 0;
+    if (*a.work) {
+        const uint32_t ep = hx_load(a.epoch);
+        const uint64_t t0 = hx_now();
+        for (;;) {
+            if (hx_load(a.flag) == ep) {
+                r = 1;
+                break;
+            }
+            if (hx_now() - t0 > a.timeout) {
+                hx_store(a.err, 1u);
+                break;
+            }
+            hx_pause();
+        }
+        __threadfence_system();
+    }
+    *(int32_t *) a.work = r;
+}
+
+// the result (or zero) into the device tensor
+static __global__ void k_host_copy(const hx_recv_args a) {
+    const int ok = *a.work;
     const int stride = blockDim.x*gridDim.x;
     for (int j = blockIdx.x*blockDim.x + threadIdx.x; j < a.n; j += stride) {
         a.dst[j] = ok ? a.res[j] : 0.0f;
@@ -155,7 +160,7 @@ void ggml_cuda_op_host_send(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.out   = (int32_t *) dst->data;
     a.flag  = (uint32_t *) ((char *) x.base + x.flag);
     a.epoch = x.epoch;
-    k_host_send<<<1, 512, 0, ctx.stream()>>>(a);
+    k_host_send<<<1, 256, 0, ctx.stream()>>>(a);
 }
 
 void ggml_cuda_op_host_recv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -171,8 +176,9 @@ void ggml_cuda_op_host_recv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     a.dst     = (float *) dst->data;
     a.n       = (int) ggml_nelements(dst);
     a.timeout = hx_timeout_ticks(ctx.device);
+    k_host_wait<<<1, 32, 0, ctx.stream()>>>(a);
     const int nblocks = std::max(1, std::min(64, (a.n + 255)/256));
-    k_host_recv<<<nblocks, 256, 0, ctx.stream()>>>(a);
+    k_host_copy<<<nblocks, 256, 0, ctx.stream()>>>(a);
 }
 
 void * ggml_cuda_host_xchg_alloc(int device, size_t size) {

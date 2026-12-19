@@ -49,7 +49,8 @@ llama_expert_cache_params llama_expert_cache_params::from_env() {
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_OVERLAP"))  { p.overlap  = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL"))  { p.prefill  = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT")) { p.prefill_min_hit = (float) atof(v); }
-    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_EXEC"))     { p.stream   = strcmp(v, "split") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_EXEC"))     { p.stream   = strcmp(v, "stream") == 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_RESERVE_MIB")) { p.reserve_bytes = (size_t) std::max(0.0, atof(v)*1048576.0); }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS")) { p.prompt_banks = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_CPU_THREADS"))  { p.cpu_threads  = std::max(0, atoi(v)); }
     return p;
@@ -217,6 +218,10 @@ struct llama_expert_cache::impl {
 
     // the prompt's ubatches since the last report: tokens on the old path, on the mixed path
     uint64_t r_pp_old = 0, r_pp_mixed = 0;
+    // the resizes since the last report: their count, time and uploads (a shrink of a layer uploads its kept experts)
+    uint64_t r_resizes = 0;
+    int64_t  r_resize_us = 0;
+    size_t   r_resize_up = 0;
 
     // the stream path (docs/DECISIONS.md 75): one exchange area per cached layer in host memory the device addresses
     struct xarea {
@@ -249,6 +254,9 @@ struct llama_expert_cache::impl {
     ggml_backend_t hcpu = nullptr;
     void (*hset_threads)(ggml_backend_t, int) = nullptr;
     int  h_threads = 0;
+    // the helper's own thread pool, kept: without one the CPU backend starts and joins its threads at every graph (a layer)
+    ggml_threadpool_t hpool = nullptr;
+    void (*hpool_free)(ggml_threadpool_t) = nullptr;
     // the helper's counts since the last report (read with the helper idle)
     std::vector<uint64_t> h_runs, h_skips;
     std::vector<double>   h_us;
@@ -645,7 +653,7 @@ struct llama_expert_cache::impl {
         swaps_pending = false;
     }
 
-    size_t resize(size_t target, const char * why) {
+    size_t resize(size_t target, const char * why, bool whole = false) {
         if (released || cached_il.empty()) {
             return 0;
         }
@@ -653,6 +661,13 @@ struct llama_expert_cache::impl {
             target = std::min(target, params.max_bytes);
         }
         finish_pending(true);
+        // the uploads that finished are cached now: the device tables of every layer say so before the next graph (a layer
+        // that is not reallocated below too; stale tables sent cached experts to the prompt's upload, copied on the device)
+        for (int il : cached_il) {
+            if (layers[il].tables_dirty) {
+                write_tables(layers[il], false);
+            }
+        }
 
         // the new slot counts from the current ones: a growth adds the best other experts, a shrink drops the worst cached
         // ones (at least EC_MIN_DROP from a layer that shrinks: fewer layers to reallocate); the content is the swaps' job
@@ -673,7 +688,33 @@ struct llama_expert_cache::impl {
         const bool grow = target >= bytes();
         // a layer that shrinks gives a sixteenth of its experts at least (1..8): fewer layers reallocated
         const int min_drop = std::max(1, std::min(EC_MIN_DROP, layers[cached_il[0]].n_expert/16));
-        std::vector<int> nk = llama_ec::adjust(vals, eb, lbytes, cur, target, grow ? 1 : min_drop);
+        std::vector<int> nk;
+        if (!grow && whole) {
+            // whole layers, the least used per byte first, until the target is reached: their buffers are freed, the others
+            // are not touched (a shrink of a layer uploads its kept experts again)
+            std::vector<std::pair<double, int>> by_value;
+            for (int il : cached_il) {
+                if (cur[il] > 0) {
+                    double v = 0;
+                    for (int e = 0; e < layers[il].n_expert; ++e) {
+                        v += layers[il].expert_slot[e] >= 0 ? layers[il].c[e] : 0.0;
+                    }
+                    by_value.emplace_back(v / (double) std::max<size_t>(1, lbytes(il, cur[il])), il);
+                }
+            }
+            std::sort(by_value.begin(), by_value.end());
+            nk = cur;
+            size_t now = bytes();
+            for (const auto & [v, il] : by_value) {
+                if (now <= target) {
+                    break;
+                }
+                now -= std::min(now, lbytes(il, cur[il]));
+                nk[il] = 0;
+            }
+        } else {
+            nk = llama_ec::adjust(vals, eb, lbytes, cur, target, grow ? 1 : min_drop);
+        }
         if (grow) {
             // a layer that grows has its old and its new buffer at once while the kept experts are copied: the largest one
             // is booked too (a shrink frees first, it needs no more)
@@ -713,9 +754,13 @@ struct llama_expert_cache::impl {
                 kmax = std::max(kmax, layers[il].k);
                 slots += layers[il].k;
             }
-            LLAMA_LOG_INFO("%s: expert cache: %s: %.0f -> %.0f MiB (target %.0f MiB), %d slots (%d..%d per layer), %d layers reallocated, "
+            LLAMA_LOG_INFO("%s: expert cache: %s: %.0f -> %.0f MiB (target %.0f MiB), %d slots (%d..%d per layer), %d layers %s, "
                 "%.0f MiB uploaded, %.0f MiB copied on the device, %.1f ms\n", __func__, why, before / 1048576.0, bytes() / 1048576.0,
-                target / 1048576.0, slots, kmin, kmax, n_changed, uploaded / 1048576.0, n_copied / 1048576.0, (ggml_time_us() - t0) / 1000.0);
+                target / 1048576.0, slots, kmin, kmax, n_changed, !grow && whole ? "dropped whole" : "reallocated", uploaded / 1048576.0,
+                n_copied / 1048576.0, (ggml_time_us() - t0) / 1000.0);
+            r_resize_us += ggml_time_us() - t0;
+            r_resize_up += uploaded;
+            r_resizes++;
         }
         return bytes();
     }
@@ -843,7 +888,7 @@ struct llama_expert_cache::impl {
     void stream_setup() {
         stream_ok = false;
         if (!params.stream) {
-            stream_why = "LLAMA_EXPERT_CACHE_EXEC=split";
+            stream_why = "the default; LLAMA_EXPERT_CACHE_EXEC=stream turns the stream path on";
             return;
         }
         if (cached_il.empty()) {
@@ -934,6 +979,11 @@ struct llama_expert_cache::impl {
             ggml_backend_free(hcpu);
             hcpu = nullptr;
         }
+        if (hpool && hpool_free) {
+            hpool_free(hpool);
+        }
+        hpool = nullptr;
+        h_threads = 0;
     }
 
     void stream_wait() {
@@ -1047,10 +1097,29 @@ struct llama_expert_cache::impl {
             GGML_ASSERT(hcpu && "expert cache: no CPU backend for the helper");
             hset_threads = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_set_n_threads");
         }
+        // the context's thread count (the split path's CPU side uses it too), a pool of that many threads kept by the helper
         const int nt = params.cpu_threads > 0 ? params.cpu_threads : std::max(1, n_threads);
-        if (nt != h_threads && hset_threads) {
-            hset_threads(hcpu, nt);
+        if (nt != h_threads) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(hcpu));
+            auto * pool_new = (ggml_threadpool_t (*)(ggml_threadpool_params *)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
+            auto * pool_set = (void (*)(ggml_backend_t, ggml_threadpool_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+            hpool_free = (void (*)(ggml_threadpool_t)) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+            if (hset_threads) {
+                hset_threads(hcpu, nt);
+            }
+            ggml_threadpool_t np = nullptr;
+            if (pool_new && pool_set && hpool_free) {
+                ggml_threadpool_params tpp = ggml_threadpool_params_default(nt);
+                np = pool_new(&tpp);
+                pool_set(hcpu, np); // nullptr: a pool per graph, as before
+            }
+            if (hpool && hpool_free) {
+                hpool_free(hpool);
+            }
+            hpool = np;
             h_threads = nt;
+            LLAMA_LOG_INFO("%s: expert cache: the stream path's helper computes with %d threads (%s)\n", __func__, nt,
+                np ? "a pool of its own" : "no pool: threads started per layer");
         }
         if (!helper.joinable()) {
             helper = std::thread([this] { helper_main(); });
@@ -1365,6 +1434,7 @@ size_t llama_expert_cache::min_step() const {
 ggml_backend_dev_t llama_expert_cache::device() const { return pimpl->dev; }
 
 size_t llama_expert_cache::step() const { return pimpl->params.step_bytes; }
+size_t llama_expert_cache::reserve() const { return pimpl->params.reserve_bytes; }
 
 bool llama_expert_cache::overlap() const { return pimpl->params.overlap; }
 
@@ -1392,8 +1462,8 @@ void llama_expert_cache::warn_once(int il, const char * why) const {
     }
 }
 
-size_t llama_expert_cache::resize(size_t target, const char * why) {
-    return pimpl->resize(target, why);
+size_t llama_expert_cache::resize(size_t target, const char * why, bool whole) {
+    return pimpl->resize(target, why, whole);
 }
 
 void llama_expert_cache::release() {
@@ -1494,14 +1564,15 @@ int64_t llama_expert_cache::copy_experts(ggml_backend_t backend, const ggml_tens
     }
     const auto & L = pimpl->layers[it->second.first];
     const int ip = it->second.second;
-    if (L.k == 0 || e < 0 || e >= L.n_expert || L.expert_slot[e] < 0) {
+    // by the device tables (what the graph's ids were made from), not by the host's slot assignment
+    if (L.k == 0 || e < 0 || e >= L.n_expert || L.h_slot_neg[e] < 0) {
         return 0;
     }
     int64_t n = 1;
-    while (e + n <= last && L.expert_slot[e + n] == L.expert_slot[e] + n) {
+    while (e + n <= last && L.h_slot_neg[e + n] == L.h_slot_neg[e] + n) {
         n++;
     }
-    ggml_tensor src_v = ec_slots_view(L.bank[ip], L.expert_slot[e], n);
+    ggml_tensor src_v = ec_slots_view(L.bank[ip], L.h_slot_neg[e], n);
     ggml_tensor dst_v = ec_slots_view(dst, e, n);
     ggml_backend_tensor_copy_async(backend, backend, &src_v, &dst_v);
     return n;
@@ -1523,7 +1594,7 @@ std::vector<int> llama_expert_cache::cached(int il) const {
 
 void llama_expert_cache::report(int slot, int task) {
     auto & P = *pimpl;
-    if (P.cached_il.empty() || (P.r_tokens == 0 && P.r_pp_old == 0 && P.r_pp_mixed == 0)) {
+    if (P.cached_il.empty() || (P.r_tokens == 0 && P.r_pp_old == 0 && P.r_pp_mixed == 0 && P.r_resizes == 0)) {
         return;
     }
     P.read_counts(); // the window still open
@@ -1589,6 +1660,14 @@ void llama_expert_cache::report(int slot, int task) {
         runs + skips ? 100.0*skips/(runs + skips) : 0.0, (unsigned long long) skips, (unsigned long long) (runs + skips),
         helper_us > 0 && P.r_tokens > 0 ? format(", the helper %.2f ms per token on the CPU", helper_us / 1000.0 / P.r_tokens).c_str() : "",
         pp.c_str(), 100.0*P.params.prefill_min_hit, P.params.prefill ? "on" : "off (LLAMA_EXPERT_CACHE_PREFILL)", 100.0*P.exp_hit);
+    if (P.r_resizes > 0 || P.params.reserve_bytes > 0) {
+        LLAMA_LOG_INFO("expert_cache: slot %d, task %d: resizes: %llu in %.1f ms, %.0f MiB uploaded; %.0f MiB left free for other users of "
+            "the device (LLAMA_EXPERT_CACHE_RESERVE_MIB)\n", slot, task, (unsigned long long) P.r_resizes, P.r_resize_us / 1000.0,
+            P.r_resize_up / 1048576.0, P.params.reserve_bytes / 1048576.0);
+    }
+    P.r_resizes = 0;
+    P.r_resize_us = 0;
+    P.r_resize_up = 0;
     if (timed) {
         // the timed token (each split on its own, synchronously): where its time goes
         const auto & bd = P.bd;
