@@ -2183,6 +2183,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_HOST_SEND:
+            {
+                ggml_compute_forward_host_send(params, tensor);
+            } break;
+        case GGML_OP_HOST_RECV:
+            {
+                ggml_compute_forward_host_recv(params, tensor);
+            } break;
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");
@@ -2513,6 +2521,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_NONE:
+        case GGML_OP_HOST_SEND:
+        case GGML_OP_HOST_RECV:
             {
                 n_tasks = 1;
             } break;

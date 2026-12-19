@@ -331,7 +331,7 @@ private:
     ggml_backend_t ecache_backend() const;  // the device backend of the cache (the first GPU)
     void   ecache_init();
     void   ecache_restore();                 // after an unpark (or a move): tables and copy stream again, empty banks
-    size_t ecache_fit(int64_t room, const char * why); // grow by up to room bytes (the budget), or shrink by -room
+    size_t ecache_fit(int64_t room, const char * why, bool exact = false); // grow by up to room bytes (the budget), or shrink by -room
     bool   ecache_below_max() const;         // the cache could take more device memory
     void   ecache_static_step();             // without the zones' budget: the cache follows the free device memory
     bool   ecache_static_done = false;
@@ -339,6 +339,24 @@ private:
     bool   ecache_ubatch_gen  = false;       // the ubatch computed now is generation (the skip callback's statistics)
     bool   ecache_wall_next   = false;       // the next generated token is timed as a whole (overlapped)
     int    ecache_overlap_warned = 0;
+
+    // the time of a generated token (also without the expert cache, docs/DECISIONS.md 75): the first of a request split by
+    // split (timed), the next as a whole with its op counts; reported at the end of the request
+    bool    tok_timing_next = true;
+    bool    tok_wall_next   = false;
+    bool    tok_have_bd     = false;
+    ggml_backend_sched_breakdown tok_bd = {};
+    int64_t tok_bd_wall_us = 0, tok_wall_us = 0;
+    int     tok_splits = 0, tok_dev_ops = 0, tok_cpu_ops = 0;
+    int64_t tok_ops[3] = { -1, 0, 0 };   // the device's ops, host launches, graph launches in the last wall token (-1: none)
+    void  (*tok_op_counts_fn)(ggml_backend_t, int64_t *) = nullptr;
+    ggml_backend_t tok_op_backend = nullptr;
+    bool    tok_op_checked = false;
+    bool    tok_op_counts(int64_t * out);
+
+    // the prompt's op offload since the last report: bytes uploaded, copied on the device, the readbacks of the ids
+    uint64_t pp_up_bytes = 0, pp_d2d_bytes = 0, pp_readbacks = 0;
+    int64_t  pp_readback_us = 0;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -601,6 +619,14 @@ private:
     size_t   zones_compute_bytes = 0;   // the compute buffer on the device, booked in the budget
     size_t   zones_internal_bytes = 0;  // the backend's own device buffers outside the ggml buffers, booked in the budget
     bool     zones_retry_put_back = false; // the compute buffer got smaller: try the flex steps that are off after the reservation
+
+    // the expert cache in generation (docs/DECISIONS.md 75): the compute buffer reserved for small batches only, its room to
+    // the cache; a large batch books and reserves the large one again (LLAMA_EXPERT_CACHE_GEN_BUFFER=0: always the large one)
+    bool     gen_small        = false;
+    int      gen_small_count  = 0;      // small batches in a row
+    size_t   gen_big_bytes    = 0;      // the device compute buffer of the large reservation
+    void     ecache_compute_mode(uint32_t n_tokens);
+    size_t   zones_device_compute_bytes() const;
 
     // the budget never above the measured free device memory minus the margin (the compute pools and buffers, and memory the
     // runtime holds back, are not booked); up: also raised to it (after a shrink, when the memory is back); returns the measured free bytes

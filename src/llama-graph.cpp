@@ -1423,6 +1423,7 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
     hdmd_inputs.clear();
+    ec_stream.clear();
 
     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
 
@@ -2421,16 +2422,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * wu, ggml_tensor * wg, ggml_tensor * wgu, ggml_tensor * wd,
             ggml_tensor * bu, ggml_tensor * bg, ggml_tensor * bgu, ggml_tensor * bd,
             ggml_tensor * ids_mm, ggml_tensor * ids_b, ggml_tensor * mm_slots, ggml_tensor * w_moe, const char * pfx,
-            bool flat = false) -> ggml_tensor * {
+            bool flat = false, bool skips = false) -> ggml_tensor * {
         auto cbn = [&](ggml_tensor * t, const char * n) {
             cb(t, (std::string(pfx) + n).c_str(), il);
         };
+        // the graph the nodes go to (the stream path builds the CPU side into a graph of its own)
+        ggml_cgraph * g = gf_side ? gf_side : gf;
         // flat (the device side of the mixed path): every (token, position) pair a row of its own with one expert, so no
         // token reads a slot twice (the uncached selections share a slot; a duplicate id per token is undefined for the
         // CUDA/HIP MMQ, [TAG_MUL_MAT_ID_DUPLICATE_ID]); the result back to [n_out, n_expert_used, n_tokens]
         auto mm_id = [&](ggml_tensor * w, ggml_tensor * x, ggml_tensor * w_s) -> ggml_tensor * {
             if (!flat) {
-                return build_lora_mm_id(w, x, ids_mm, w_s, mm_slots);
+                ggml_tensor * r = build_lora_mm_id(w, x, ids_mm, w_s, mm_slots);
+                // ids with -1 (the prompt's two halves of a cached layer): the backends that skip a -1 only when told
+                if (skips && r->op == GGML_OP_MUL_MAT_ID) {
+                    ggml_mul_mat_id_set_skips(r);
+                }
+                return r;
             }
             const int64_t n_used = ids_mm->ne[0];
             if (x->ne[1] != n_used) {
@@ -2632,7 +2640,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cbn(experts, "weighted");
         }
 
-        ggml_build_forward_expand(gf, experts);
+        ggml_build_forward_expand(g, experts);
 
         ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
@@ -2646,7 +2654,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         for (uint32_t i = 0; i < n_expert_used_il; ++i) {
             cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-            ggml_build_forward_expand(gf, cur_experts[i]);
+            ggml_build_forward_expand(g, cur_experts[i]);
         }
 
         // aggregate experts
@@ -2655,7 +2663,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         for (uint32_t i = 1; i < n_expert_used_il; ++i) {
             moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
 
-            ggml_build_forward_expand(gf, moe_out);
+            ggml_build_forward_expand(g, moe_out);
         }
 
         if (n_expert_used_il == 1) {
@@ -2670,11 +2678,65 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     const llama_expert_cache_layer * ec = slots == nullptr ? build_moe_ecache_layer(il, n_tokens,
         { up_exps, gate_exps, gate_up_exps, down_exps }) : nullptr;
+    // the prompt's old path of a cached layer: the cached experts from the banks (docs/DECISIONS.md 75)
+    const llama_expert_cache_layer * ecp = slots == nullptr && ec == nullptr ? build_moe_ecache_layer(il, n_tokens,
+        { up_exps, gate_exps, gate_up_exps, down_exps }, true) : nullptr;
+
+    auto pick = [](const std::map<const ggml_tensor *, ggml_tensor *> & m, ggml_tensor * t) -> ggml_tensor * {
+        if (t == nullptr) {
+            return nullptr;
+        }
+        const auto it = m.find(t);
+        return it != m.end() ? it->second : t;
+    };
 
     ggml_tensor * moe_out = nullptr;
-    if (ec == nullptr) {
+    if (ec == nullptr && ecp == nullptr) {
         moe_out = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps, up_exps_b, gate_exps_b, gate_up_exps_b, down_exps_b,
             selected_experts, selected_experts, slots, weights, "ffn_moe_");
+    } else if (ecp != nullptr) {
+        // the prompt's old path of a cached layer (docs/DECISIONS.md 75): the cached experts read from the banks, the others
+        // by the op offload of the model's weights, whose ids are -1 for the cached ones (only the others are uploaded, no
+        // copy on the device); each selection is computed once, the -1 rows of either sum are zero
+        const int64_t n_used = selected_experts->ne[0];
+        const bool    all    = ecp->k >= ecp->n_expert;
+        ggml_tensor * ids    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * ids_1d = ggml_reshape_1d(ctx0, ids, n_used*n_tokens);
+        ggml_tensor * ids_bank = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, all ? ecp->slot_of : ecp->slot_neg, ids_1d), n_used, n_tokens);
+        ggml_tensor * ids_bias = all ? ids : ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ecp->id_cached, ids_1d), n_used, n_tokens);
+        cb(ids_bank, "ffn_moe_ids_bank", il);
+        ggml_tensor * ids_unc = nullptr;
+        if (!all) {
+            ids_unc = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ecp->cpu_id, ids_1d), n_used, n_tokens);
+            cb(ids_unc, "ffn_moe_ids_unc", il);
+        }
+        for (ggml_tensor * t : { ids_bank, ids_bias, ids_unc }) {
+            if (t) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+        ggml_tensor * out_bank = experts_sum(cur,
+            pick(ecp->bank, up_exps), pick(ecp->bank, gate_exps), pick(ecp->bank, gate_up_exps), pick(ecp->bank, down_exps),
+            pick(ecp->dev, up_exps_b), pick(ecp->dev, gate_exps_b), pick(ecp->dev, gate_up_exps_b), pick(ecp->dev, down_exps_b),
+            ids_bank, ids_bias, nullptr, weights, "ffn_moe_bank_", false, !all);
+        ggml_build_forward_expand(gf, out_bank);
+        if (all) {
+            moe_out = out_bank;
+        } else {
+            const int n_unc0 = ggml_graph_n_nodes(gf);
+            ggml_tensor * out_unc = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps, up_exps_b, gate_exps_b, gate_up_exps_b,
+                down_exps_b, ids_unc, ids_unc, nullptr, weights, "ffn_moe_", false, true);
+            ggml_build_forward_expand(gf, out_unc);
+            // the first expert product starts a split: its ids are known before it, the copy callback uploads what they use
+            for (int i = n_unc0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * t = ggml_graph_node(gf, i);
+                if (t->op == GGML_OP_MUL_MAT_ID) {
+                    ggml_backend_sched_split_before(sched, t);
+                    break;
+                }
+            }
+            moe_out = ggml_add(ctx0, out_bank, out_unc);
+        }
     } else {
         // mixed path (expert cache, docs/DECISIONS.md 72, 74): the cached experts on the device, the others on the CPU at the same
         // time (the scheduler queues the device split before the CPU computes), the two sums added at the end of the layer; a
@@ -2712,13 +2774,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cnt = ggml_cpy(ctx0, ggml_add(ctx0, ec->cnt, cs), ec->cnt);
             cb(cnt, "ffn_moe_count", il);
         }
-        auto pick = [](const std::map<const ggml_tensor *, ggml_tensor *> & m, ggml_tensor * t) -> ggml_tensor * {
-            if (t == nullptr) {
-                return nullptr;
-            }
-            const auto it = m.find(t);
-            return it != m.end() ? it->second : t;
-        };
         auto set_backend = [&](int i0, ggml_backend_t backend) {
             for (int i = i0; i < ggml_graph_n_nodes(gf); ++i) {
                 ggml_tensor * t = ggml_graph_node(gf, i);
@@ -2767,7 +2822,57 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             return out_cpu;
         };
 
-        if (all) {
+        // the stream path (docs/DECISIONS.md 75): the device sends the layer's input, the CPU ids and the weights to the cache's
+        // helper thread (host memory), computes its own side, then waits in its queue for the helper's sum; with no uncached
+        // selection the helper skips the layer and the device does not wait. One split, no host synchronization.
+        const bool stream = !all && ec->k > 0 && ecache->stream(n_tokens) && ec->x_embd >= n_embd && ec->x_used >= n_used &&
+            ec->backend != nullptr;
+        if (stream) {
+            ggml_tensor * mask_sel = ggml_get_rows(ctx0, ec->mask, ids_1d); // [1, n_ids]
+            ggml_tensor * n_cpu = ggml_sum(ctx0, ggml_scale_bias(ctx0, mask_sel, -1.0f, 1.0f));
+            cb(n_cpu, "ffn_moe_n_cpu", il);
+            ggml_tensor * x_c = ggml_is_contiguous(cur)     ? cur     : ggml_cont(ctx0, cur);
+            ggml_tensor * w_c = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+            const int n_s0 = ggml_graph_n_nodes(gf);
+            ggml_tensor * sent = ggml_host_send(ctx0, x_c, ids_cpu, w_c, n_cpu, &ec->xsend);
+            cb(sent, "ffn_moe_sent", il);
+            ggml_build_forward_expand(gf, sent);
+            set_backend(n_s0, ec->backend);
+            ggml_tensor * out_dev = device_side();
+            const int n_r0 = ggml_graph_n_nodes(gf);
+            ggml_tensor * got = ggml_host_recv(ctx0, sent, out_dev, n_embd, n_tokens, &ec->xrecv);
+            cb(got, "ffn_moe_stream_out", il);
+            moe_out = ggml_add(ctx0, out_dev, got);
+            ggml_build_forward_expand(gf, moe_out);
+            set_backend(n_r0, ec->backend);
+
+            // the CPU side into a graph of its own: its inputs live in the exchange memory, the helper computes it
+            auto & sg = res->ec_stream;
+            if (sg.gf == nullptr) {
+                sg.gf = ggml_new_graph_custom(ctx0, (size_t) LLAMA_EC_STREAM_NODES*hparams.n_layer(), false);
+            }
+            llama_ec_stream_layer sl;
+            sl.il  = il;
+            sl.gf  = ggml_new_graph_custom(ctx0, LLAMA_EC_STREAM_NODES, false);
+            sl.x   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, cur->ne[1], n_tokens);
+            sl.ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_used, n_tokens);
+            sl.w   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, weights->ne[0], weights->ne[1], weights->ne[2]);
+            ggml_format_name(sl.x,   "ffn_moe_stream_x-%d", il);
+            ggml_format_name(sl.ids, "ffn_moe_stream_ids-%d", il);
+            ggml_format_name(sl.w,   "ffn_moe_stream_w-%d", il);
+            gf_side = sl.gf;
+            ggml_tensor * out_h = experts_sum(sl.x, up_exps, gate_exps, gate_up_exps, down_exps,
+                pick(ec->host, up_exps_b), pick(ec->host, gate_exps_b), pick(ec->host, gate_up_exps_b), pick(ec->host, down_exps_b),
+                sl.ids, sl.ids, nullptr, sl.w, "ffn_moe_stream_");
+            if (out_h->view_src != nullptr || !ggml_is_contiguous(out_h)) {
+                out_h = ggml_cont(ctx0, out_h);
+            }
+            ggml_build_forward_expand(sl.gf, out_h);
+            gf_side = nullptr;
+            sl.out = out_h;
+            ggml_build_forward_expand(sg.gf, out_h);
+            sg.layers.push_back(sl);
+        } else if (all) {
             // every expert cached: the device only, no split of the CPU
             moe_out = device_side();
         } else if (ec->k == 0) {
@@ -2793,11 +2898,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
-const llama_expert_cache_layer * llm_graph_context::build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws) const {
+const llama_expert_cache_layer * llm_graph_context::build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws,
+        bool prompt) const {
     if (ecache == nullptr) {
         return nullptr;
     }
-    const llama_expert_cache_layer * ec = ecache->graph_layer(il, n_tokens);
+    const llama_expert_cache_layer * ec = prompt ? ecache->prompt_layer(il, n_tokens) : ecache->graph_layer(il, n_tokens);
     if (ec == nullptr) {
         return nullptr;
     }

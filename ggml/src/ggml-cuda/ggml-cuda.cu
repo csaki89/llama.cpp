@@ -72,6 +72,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/hostx.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -3575,6 +3576,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    // dual-buffer fork: ids that may hold -1 take MMQ, or the general path (which skips a -1 and waits)
+    if (ggml_mul_mat_id_get_skips(dst)) {
+        return !ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+    }
+
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
         if (ggml_is_quantized(src0->type)) {
             if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
@@ -3609,8 +3615,17 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    // dual-buffer fork: ids that may hold -1 (ggml_mul_mat_id_set_skips) take MMQ (it skips them, ggml_cuda_mul_mat_q), or
+    // the general path below; the vector kernels and MMF read the expert of every slot
+    const bool skips = ggml_mul_mat_id_get_skips(dst);
+    if (skips && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+        return;
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+    if (!skips && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
         if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
             if (ggml_is_quantized(src0->type)) {
@@ -3663,17 +3678,28 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     std::vector<int32_t> tokens_per_expert(ne02);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
-    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
+    ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), (ne2 *n_expert_used + 1)* ne0*ts_dst_sorted); // + the zero row (dual-buffer fork)
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(ggml_cuda_memcpy_async(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    // dual-buffer fork: a slot with the id -1 gets the zero row after the sorted results (the last get_rows reads it)
+    int64_t n_skipped = 0;
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+            if (expert_to_use < 0) {
+                ids_from_sorted_host[i12*n_expert_used + iex] = (int32_t) ne_get_rows;
+                n_skipped++;
+            }
+        }
+    }
     for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                assert(expert_to_use >= -1 && expert_to_use < ne02);
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -3683,7 +3709,14 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
         }
     }
-    GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows));
+    GGML_ASSERT(ids_to_sorted_host.size() + n_skipped == size_t(ne_get_rows));
+    // the rows to gather: as many as there are slots (a skipped one gathers token 0, unused)
+    while (ids_to_sorted_host.size() < size_t(ne_get_rows)) {
+        ids_to_sorted_host.push_back(0);
+    }
+    if (n_skipped > 0) {
+        CUDA_CHECK(cudaMemsetAsync((char *) dst_sorted.ptr + ne_get_rows*ne0*ts_dst_sorted, 0, ne0*ts_dst_sorted, stream));
+    }
 
     ids_to_sorted_host.insert(ids_to_sorted_host.end(), ids_from_sorted_host.begin(), ids_from_sorted_host.end());
 
@@ -4097,6 +4130,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_OPT_STEP_SGD:
             ggml_cuda_opt_step_sgd(ctx, dst);
             break;
+        case GGML_OP_HOST_SEND:
+            ggml_cuda_op_host_send(ctx, dst);
+            break;
+        case GGML_OP_HOST_RECV:
+            ggml_cuda_op_host_recv(ctx, dst);
+            break;
         case GGML_OP_SOLVE_TRI:
             ggml_cuda_op_solve_tri(ctx, dst);
             break;
@@ -4404,6 +4443,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    cuda_ctx->op_counts.launches++;
+    cuda_ctx->op_counts.graph_launches++;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -5361,6 +5402,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 0;
     }
 
+    // dual-buffer fork: no fusion with a MUL_MAT_ID whose ids may hold -1 (its own paths zero the skipped rows)
+    for (int j = i; j < std::min(cgraph->n_nodes, i + 8); ++j) {
+        if (ggml_mul_mat_id_get_skips(cgraph->nodes[j])) {
+            return 0;
+        }
+    }
+
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
@@ -6155,6 +6203,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         is_concurrent_event_active = false;
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
+    int64_t                      n_ops_eval = 0; // dual-buffer fork: the ops launched or captured (op counts)
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
@@ -6331,6 +6380,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                n_ops_eval++;
+                cuda_ctx->op_counts.ops++;
+                if (!use_cuda_graph) {
+                    cuda_ctx->op_counts.launches++;
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -6345,6 +6399,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            graph->n_ops = n_ops_eval;
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -6366,7 +6421,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+            cuda_ctx->op_counts.launches++;
+            cuda_ctx->op_counts.graph_launches++;
         }
+        cuda_ctx->op_counts.ops += graph->n_ops;
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
@@ -7816,6 +7874,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DIAG:
         case GGML_OP_SOLVE_TRI:
             return true;
+        case GGML_OP_HOST_SEND:
+            for (int i = 0; i < 3; ++i) {
+                if (op->src[i] && (!ggml_is_contiguous(op->src[i]) || ggml_nbytes(op->src[i]) % 4 != 0)) {
+                    return false;
+                }
+            }
+            return !op->src[3] || op->src[3]->type == GGML_TYPE_F32;
+        case GGML_OP_HOST_RECV:
+            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
@@ -8011,6 +8078,21 @@ static int ggml_backend_cuda_ptr_on_device(ggml_backend_dev_t dev, const void * 
 
 // the runtime state of a backend as "key=value;..." (streams, pool, CUDA graphs; keys with n_: counts since the last call, which
 // resets them). A diagnostic of the dual-buffer fork: the state after an unpark against the one after the load (DECISIONS.md 55)
+// dual-buffer fork: the ops the context ran since it started (each launched alone, or in a graph launch), the host launches
+// (an op launched alone, or a graph launch), the graph launches: out[3], cumulative
+static void ggml_backend_cuda_get_op_counts(ggml_backend_t backend, int64_t * out) {
+    const ggml_backend_cuda_context * ctx = (const ggml_backend_cuda_context *) backend->context;
+    out[0] = ctx->op_counts.ops;
+    out[1] = ctx->op_counts.launches;
+    out[2] = ctx->op_counts.graph_launches;
+}
+
+// dual-buffer fork: the exchange memory of the host exchange (ggml_host_send, ggml_host_recv) for a device
+static void * ggml_backend_cuda_host_xchg_alloc(ggml_backend_dev_t dev, size_t size) {
+    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_host_xchg_alloc(dctx->device, size);
+}
+
 static int ggml_backend_cuda_get_state(ggml_backend_t backend, char * buf, size_t size) {
     if (!backend || !ggml_backend_is_cuda(backend) || !buf || size == 0) {
         return 0;
@@ -8067,6 +8149,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_state") == 0) {
         return (void *)ggml_backend_cuda_get_state;
+    }
+    if (strcmp(name, "ggml_backend_get_op_counts") == 0) {
+        return (void *)ggml_backend_cuda_get_op_counts;
+    }
+    if (strcmp(name, "ggml_backend_host_xchg_alloc") == 0) {
+        return (void *)ggml_backend_cuda_host_xchg_alloc;
+    }
+    if (strcmp(name, "ggml_backend_host_xchg_free") == 0) {
+        return (void *)ggml_cuda_host_xchg_free;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

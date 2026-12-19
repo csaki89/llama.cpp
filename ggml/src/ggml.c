@@ -1115,9 +1115,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+
+    "HOST_SEND",
+    "HOST_RECV",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1231,9 +1234,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+
+    "host_send(x)",
+    "host_recv(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3477,6 +3483,64 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[0] = as;
     result->src[1] = b;
     result->src[2] = ids;
+
+    return result;
+}
+
+// ggml_mul_mat_id_set_skips: the mark in the last op parameter (0, 1: accumulator precision, hint; 3: src precision)
+
+void ggml_mul_mat_id_set_skips(struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
+    ggml_set_op_params_i32(a, GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1, 1);
+}
+
+bool ggml_mul_mat_id_get_skips(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(a, GGML_MAX_OP_PARAMS/sizeof(int32_t) - 1) != 0;
+}
+
+// ggml_host_send, ggml_host_recv
+
+static_assert(sizeof(struct ggml_host_xchg) <= GGML_MAX_OP_PARAMS, "ggml_host_xchg does not fit the op parameters");
+
+struct ggml_tensor * ggml_host_send(
+        struct ggml_context         * ctx,
+        struct ggml_tensor          * a,
+        struct ggml_tensor          * b,
+        struct ggml_tensor          * c,
+        struct ggml_tensor          * work,
+        const struct ggml_host_xchg * x) {
+    GGML_ASSERT(a && ggml_is_contiguous(a));
+    GGML_ASSERT(!b || ggml_is_contiguous(b));
+    GGML_ASSERT(!c || ggml_is_contiguous(c));
+    GGML_ASSERT(!work || (work->type == GGML_TYPE_F32 && ggml_nelements(work) == 1));
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    ggml_set_op_params(result, x, sizeof(*x));
+
+    result->op     = GGML_OP_HOST_SEND;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = c;
+    result->src[3] = work;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_host_recv(
+        struct ggml_context         * ctx,
+        struct ggml_tensor          * sent,
+        struct ggml_tensor          * after,
+        int64_t                       ne0,
+        int64_t                       ne1,
+        const struct ggml_host_xchg * x) {
+    GGML_ASSERT(sent && sent->op == GGML_OP_HOST_SEND);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+    ggml_set_op_params(result, x, sizeof(*x));
+
+    result->op     = GGML_OP_HOST_RECV;
+    result->src[0] = sent;
+    result->src[1] = after;
 
     return result;
 }

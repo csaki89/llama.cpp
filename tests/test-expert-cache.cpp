@@ -312,7 +312,8 @@ static bool run_request(llama_context * ctx, int n_prompt, int n_gen, int pos0, 
 // the model with its experts in host memory (dual-buffer copies) and the rest on the GPU (gpu) or the CPU; two requests;
 // exps_gpu: the old placement with every expert on the GPU too (the reference of the device's own numbers)
 // dyn: a dynamic KV (256 cells growing to 1024) and a long prompt: the KV growth takes room from a filled cache
-static bool run(const std::string & path, bool gpu, std::vector<float> & logits, bool exps_gpu = false, bool dyn = false) {
+static bool run(const std::string & path, bool gpu, std::vector<float> & logits, bool exps_gpu = false, bool dyn = false,
+        bool prompt = false) {
     llama_model_params mp = llama_model_default_params();
     static const llama_model_tensor_buft_override ovr[] = {
         { "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
@@ -333,6 +334,9 @@ static bool run(const std::string & path, bool gpu, std::vector<float> & logits,
     cp.n_ubatch   = 64;
     cp.n_threads  = 2;
     cp.op_offload = false; // the prompt on the CPU too: the comparison is about the generation
+    if (prompt) {
+        cp.op_offload = true; // the prompt's old path: the experts uploaded (the cached ones read from the banks)
+    }
     if (dyn) {
         cp.n_ctx           = 1024;
         cp.n_ctx_init      = 256;
@@ -345,6 +349,17 @@ static bool run(const std::string & path, bool gpu, std::vector<float> & logits,
         // a short request fills the cache, the long prompt after it needs room for its K/V
         ok = ok && run_request(ctx, 9, 4, 0, logits);
         ok = ok && run_request(ctx, 300, 12, 13, logits);
+        llama_free(ctx);
+        llama_model_free(model);
+        return ok;
+    }
+    if (prompt) {
+        // two 48-token prompts (large batches: the op offload) with a few tokens each
+        ok = ok && run_request(ctx, 48, 3, 0, logits);
+        ok = ok && run_request(ctx, 48, 3, 51, logits);
+        if (ok) {
+            llama_expert_cache_report(ctx, 0, 1);
+        }
         llama_free(ctx);
         llama_model_free(model);
         return ok;
@@ -429,6 +444,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     set_env("LLAMA_EXPERT_CACHE_DECAY", "0.5");
     set_env("LLAMA_EXPERT_CACHE_TIMING", "1");
     set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_PREFILL", "1");
     set_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT", "0"); // the large batches (48 tokens) on the mixed path too
 
     // the old path: the cache off, the same placement
@@ -437,6 +453,10 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     log_text.clear();
     CHECK(run(path, gpu, ref), "%s: the run without the cache", where);
     CHECK(log_text.find("expert cache: off") != std::string::npos, "%s: the cache is off", where);
+    // the old placement's token, split by split, and its ops (docs/DECISIONS.md 75)
+    CHECK(log_text.find("llama_context: slot 0, task 1: a token, every split on its own:") != std::string::npos,
+        "%s: the time of a token without the cache", where);
+    CHECK(log_text.find(" device ops, ") != std::string::npos, "%s: the ops of a token without the cache", where);
     // on a GPU the experts' own numbers: the old path with every expert on the GPU; the mixed path lies between the two
     std::vector<float> ref_dev;
     double d_dev = 0;
@@ -489,6 +509,16 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
                 "%s, %s MiB: the cache was sized", where, mib);
         }
         CHECK(count_of(log_text, "summary:") >= 2, "%s, %s MiB: a report per request", where, mib);
+        // the stream path where the device runs the exchange (the CPU as the device), else the split path
+        if (part) {
+            const bool stream = log_text.find("generation on the stream path") != std::string::npos;
+            CHECK(stream == !gpu || (gpu && log_text.find("generation on the split path") != std::string::npos),
+                "%s, %s MiB: generation on the %s path", where, mib, gpu ? "split (Vulkan has no exchange)" : "stream");
+            if (!gpu) {
+                CHECK(log_text.find(", the helper ") != std::string::npos, "%s, %s MiB: the helper computed the CPU side", where, mib);
+                CHECK(log_text.find("the stream path failed") == std::string::npos, "%s, %s MiB: no wait timed out", where, mib);
+            }
+        }
         if (gpu && part) {
             CHECK(log_text.find("did not overlap") == std::string::npos, "%s, %s MiB: the two sides overlapped", where, mib);
             CHECK(log_text.find("per token: CPU") != std::string::npos, "%s, %s MiB: the timed tokens per layer", where, mib);
@@ -518,8 +548,60 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         CHECK(n_down >= 4, "%s: the resizes between the requests (%d)", where, n_down);
         CHECK(log_text.find("MiB copied on the device") != std::string::npos, "%s: the resize lines", where);
         if (gpu) { // with the CPU as the device the whole graph is one split: its statistics are not kept
-            CHECK(log_text.find("prompt: the mixed path, hit") != std::string::npos, "%s: the prompt's large batches on the mixed path", where);
+            CHECK(log_text.find("tokens on the mixed path (the expected hit), hit") != std::string::npos, "%s: the prompt's large batches on the mixed path", where);
         }
+    }
+
+    // the split path against the stream path (the CPU as the device: the same numbers), LLAMA_EXPERT_CACHE_EXEC=split
+    if (!gpu) {
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
+        set_env("LLAMA_EXPERT_CACHE_EXEC", "split");
+        std::vector<float> got_split;
+        log_text.clear();
+        CHECK(run(path, gpu, got_split), "%s: the split path", where);
+        const double d = max_diff(ref, got_split);
+        printf("%s, the split path (LLAMA_EXPERT_CACHE_EXEC=split): max |logit difference| %.3g\n", where, d);
+        CHECK(d <= tol, "%s, the split path: the logits differ by %.3g > %.3g", where, d, tol);
+        CHECK(log_text.find("generation on the split path (LLAMA_EXPERT_CACHE_EXEC=split)") != std::string::npos, "%s: the split path's line", where);
+        set_env("LLAMA_EXPERT_CACHE_EXEC", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+    }
+
+    // the prompt's old path (op offload): the cached experts read from the banks, the others uploaded (their ids -1 on the
+    // other side); against the old placement, and the copies of LLAMA_EXPERT_CACHE_PROMPT_BANKS=0
+    {
+        set_env("LLAMA_EXPERT_CACHE_PREFILL", nullptr);
+        std::vector<float> ref_pp, ref_pp_dev, got_pp, got_pp_copy;
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        CHECK(run(path, gpu, ref_pp, false, false, true), "%s: the prompts without the cache", where);
+        double tol_pp = tol;
+        if (gpu) {
+            CHECK(run(path, gpu, ref_pp_dev, true, false, true), "%s: the prompts with the experts on the GPU", where);
+            tol_pp = 1.25*max_diff(ref_pp, ref_pp_dev) + 1e-3*scale;
+        }
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
+        log_text.clear();
+        CHECK(run(path, gpu, got_pp, false, false, true), "%s: the prompts with the cache", where);
+        double d = max_diff(ref_pp, got_pp);
+        printf("%s, the prompt's old path from the banks: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_pp);
+        CHECK(d <= tol_pp, "%s, the prompt from the banks: the logits differ by %.3g > %.3g", where, d, tol_pp);
+        CHECK(log_text.find("tokens on the old path (op offload; the cached experts read from the banks") != std::string::npos,
+            "%s: the prompt's old path from the banks", where);
+        if (gpu) {
+            CHECK(log_text.find("MiB of experts uploaded, 0 MiB copied on the device") != std::string::npos,
+                "%s: the prompt uploads without copies on the device", where);
+        }
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS", "0");
+        log_text.clear();
+        CHECK(run(path, gpu, got_pp_copy, false, false, true), "%s: the prompts with the copies", where);
+        d = max_diff(ref_pp, got_pp_copy);
+        printf("%s, the prompt's old path with the copies (LLAMA_EXPERT_CACHE_PROMPT_BANKS=0): max |logit difference| %.3g\n", where, d);
+        CHECK(d <= tol_pp, "%s, the prompt with the copies: the logits differ by %.3g > %.3g", where, d, tol_pp);
+        CHECK(log_text.find("the cached experts copied into the upload") != std::string::npos, "%s: the copies' line", where);
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_PREFILL", "1");
     }
 
     // a filled cache gives room to the KV (dynamic, a fixed budget of 1 MiB): the experts it keeps are copied on the device
@@ -539,6 +621,8 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         printf("%s, dynamic KV, the cache shrinks for it: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_dyn);
         CHECK(d <= tol_dyn, "%s, dynamic KV: the logits differ by %.3g > %.3g", where, d, tol_dyn);
         CHECK(log_text.find("the KV or another allocation needs room") != std::string::npos, "%s, dynamic KV: the cache shrank", where);
+        // generation: the compute buffer for small batches only, the large one back for the next prompt
+        CHECK(log_text.find("the compute buffer for batches of up to") != std::string::npos, "%s, dynamic KV: the small compute buffer", where);
         set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
         set_env("LLAMA_EXPERT_CACHE_STEP_MIB", nullptr);
     }
@@ -587,6 +671,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
     set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_PREFILL", nullptr);
 }
 
 int main() {

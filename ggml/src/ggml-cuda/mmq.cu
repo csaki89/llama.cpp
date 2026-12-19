@@ -321,7 +321,17 @@ void ggml_cuda_mul_mat_q(
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
-    const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
+    // dual-buffer fork: ids that may hold -1 (ggml_mul_mat_id_set_skips): no expert claims those slots, so the columns
+    // below the first expert's, their tiles and their result rows are never written: all zeroed first (a tile with no
+    // columns returns at once), and no scatter (it would write the -1 slots' rows)
+    const bool skips = ggml_mul_mat_id_get_skips(dst);
+    const bool dedup_bcast = ne11 == 1 && n_expert_used > 1 && !skips;
+    if (skips) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+        CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), 0, ne_get_rows*sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(ids_dst.get(), 0, (ne_get_rows + J_best - 1)*sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj*sizeof(ggml_cuda_mm_id_tile_spec), stream));
+    }
 
     {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));

@@ -9,8 +9,11 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
+#include <thread>
 
 // ggml_compute_forward_dup
 
@@ -12528,5 +12531,63 @@ void ggml_compute_forward_lightning_indexer(
                 dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
+    }
+}
+
+// ggml_compute_forward_host_send, ggml_compute_forward_host_recv (dual-buffer fork): the host exchange with the CPU as the
+// device (the test aid of the expert cache); the flags are written after the data with a release fence and read with an
+// acquire one, as on a device
+
+void ggml_compute_forward_host_send(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    ggml_host_xchg x;
+    memcpy(&x, dst->op_params, sizeof(x));
+    for (int i = 0; i < 3; ++i) {
+        const ggml_tensor * s = dst->src[i];
+        if (s) {
+            memcpy((char *) x.base + x.off[i], s->data, ggml_nbytes(s));
+        }
+    }
+    const ggml_tensor * w = dst->src[3];
+    const int32_t work = w ? *(const float *) w->data > 0.5f : 1;
+    *(int32_t *) dst->data = work;
+    const uint32_t ep = *(const volatile uint32_t *) x.epoch;
+    std::atomic_thread_fence(std::memory_order_release);
+    *(volatile uint32_t *) ((char *) x.base + x.flag) = 2*ep + (uint32_t) work;
+}
+
+void ggml_compute_forward_host_recv(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    ggml_host_xchg x;
+    memcpy(&x, dst->op_params, sizeof(x));
+    const int32_t work = *(const int32_t *) dst->src[0]->data;
+    bool ok = false;
+    if (work) {
+        const uint32_t ep = *(const volatile uint32_t *) x.epoch;
+        const volatile uint32_t * f = (const volatile uint32_t *) ((const char *) x.base + x.flag);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t n = 0; ; ++n) {
+            if (*f == ep) {
+                ok = true;
+                break;
+            }
+            if ((n & 1023) == 1023) {
+                std::this_thread::yield();
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
+                    *(volatile uint32_t *) ((char *) x.base + x.err) = 1;
+                    break;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+    if (ok) {
+        memcpy(dst->data, (const char *) x.base + x.off[0], ggml_nbytes(dst));
+    } else {
+        memset(dst->data, 0, ggml_nbytes(dst));
     }
 }

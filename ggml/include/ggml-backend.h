@@ -379,6 +379,8 @@ extern "C" {
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+    // the ops (no views) of the last graph's splits on a backend (dual-buffer fork: the ops per token)
+    GGML_API int                  ggml_backend_sched_get_n_ops(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
@@ -400,7 +402,8 @@ extern "C" {
 
     // Overlap: a split of the CPU backend followed by a split of another backend that reads nothing the CPU split makes runs
     // at the same time as it: its inputs are copied first, the other split is queued (async), then the CPU computes. Off by
-    // default. `timed`: the pairs run one after the other instead, each timed synchronously (see get_overlap_times).
+    // default. `timed`: the pairs run one after the other instead, each timed synchronously (see get_overlap_times); every
+    // other split is timed too (get_breakdown), also with the overlap off.
     GGML_API void                 ggml_backend_sched_set_overlap(ggml_backend_sched_t sched, bool enable, bool timed);
     // the node starts a new split (in the same backend too); kept until the next reset, like the tensor backends
     GGML_API void                 ggml_backend_sched_split_before(ggml_backend_sched_t sched, struct ggml_tensor * node);

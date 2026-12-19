@@ -4,16 +4,28 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <queue>
+#include <thread>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#define EC_PAUSE() _mm_pause()
+#else
+#define EC_PAUSE() std::this_thread::yield()
+#endif
 
 // docs/DECISIONS.md 72
 
@@ -37,6 +49,9 @@ llama_expert_cache_params llama_expert_cache_params::from_env() {
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_OVERLAP"))  { p.overlap  = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL"))  { p.prefill  = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT")) { p.prefill_min_hit = (float) atof(v); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_EXEC"))     { p.stream   = strcmp(v, "split") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS")) { p.prompt_banks = strcmp(v, "0") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_CPU_THREADS"))  { p.cpu_threads  = std::max(0, atoi(v)); }
     return p;
 }
 
@@ -133,7 +148,7 @@ struct llama_expert_cache::impl {
         std::vector<int> pending;     // [n_expert], the slot an expert is being uploaded to, -1 = none
 
         // tables: host mirrors of the device tensors
-        std::vector<int32_t> h_slot, h_cpu;
+        std::vector<int32_t> h_slot, h_cpu, h_slot_neg, h_id_cached;
         std::vector<float>   h_mask;
         bool tables_dirty = true;
 
@@ -148,6 +163,7 @@ struct llama_expert_cache::impl {
         uint64_t r_cpu_runs = 0, r_cpu_skips = 0;       // generation: the CPU side computed / skipped (every selection cached)
         uint64_t r_pp_sel = 0, r_pp_cpu = 0;            // prompt (the mixed path): selections, those on the CPU
         uint64_t r_timed_skips = 0;
+        double   r_helper_us = 0;                       // the stream path: the helper's CPU time
         uint64_t t_total = 0, t_hit = 0, t_swaps = 0; // since the start (exit line)
 
         llama_expert_cache_layer g;
@@ -198,6 +214,46 @@ struct llama_expert_cache::impl {
     size_t last_logged_bytes = 0;
 
     mutable std::vector<bool> warned;
+
+    // the prompt's ubatches since the last report: tokens on the old path, on the mixed path
+    uint64_t r_pp_old = 0, r_pp_mixed = 0;
+
+    // the stream path (docs/DECISIONS.md 75): one exchange area per cached layer in host memory the device addresses
+    struct xarea {
+        size_t hdr = 0, x = 0, ids = 0, w = 0, res = 0; // offsets: the flags (ready, done, err), then the data
+    };
+    std::vector<xarea> xa;          // by il
+    uint8_t * xbase = nullptr;      // the exchange memory, its first word the epoch
+    size_t    xsize = 0;
+    int64_t   xtok  = 0;            // tokens an area holds
+    void   (*xfree)(void *) = nullptr;
+    std::vector<uint8_t> xown;      // the CPU as the device (test aid): our own memory
+    ggml_backend_buffer_ptr xbuf;   // a CPU buffer over it: the CPU graph's inputs live there
+    bool stream_ok = false;
+    std::string stream_why;
+    uint32_t epoch = 0;
+
+    // the helper thread: computes the CPU side of the stream layers of the current token, layer by layer
+    struct hlayer {
+        int il;
+        ggml_cgraph * gf;
+        const ggml_tensor * out;
+        size_t ready, done, res;
+    };
+    std::thread helper;
+    std::mutex  hmu;
+    std::condition_variable hcv;
+    bool h_quit = false, h_busy = false, h_has_job = false;
+    std::vector<hlayer> h_job;
+    uint32_t h_epoch = 0;
+    ggml_backend_t hcpu = nullptr;
+    void (*hset_threads)(ggml_backend_t, int) = nullptr;
+    int  h_threads = 0;
+    // the helper's counts since the last report (read with the helper idle)
+    std::vector<uint64_t> h_runs, h_skips;
+    std::vector<double>   h_us;
+    uint64_t h_timeouts = 0;
+    bool     h_failed   = false;
 
     // copy_experts lookups: the model tensor or its host instance -> (layer, index)
     std::map<const ggml_tensor *, std::pair<int, int>> by_tensor;
@@ -274,6 +330,8 @@ struct llama_expert_cache::impl {
             L.expert_slot.assign(L.n_expert, -1);
             L.pending.assign(L.n_expert, -1);
             L.h_slot.assign(L.n_expert, 0);
+            L.h_slot_neg.assign(L.n_expert, -1);
+            L.h_id_cached.assign(L.n_expert, -1);
             L.h_cpu.resize(L.n_expert);
             L.h_mask.assign(L.n_expert, 0.0f);
             for (int e = 0; e < L.n_expert; ++e) {
@@ -354,6 +412,7 @@ struct llama_expert_cache::impl {
     }
 
     ~impl() {
+        stream_stop();
         if (!cached_il.empty()) {
             save("exit");
             uint64_t tot = 0, hit = 0, sw = 0;
@@ -368,9 +427,14 @@ struct llama_expert_cache::impl {
             }
         }
         release_device();
+        if (xfree && xbase) {
+            xfree(xbase);
+        }
+        xbase = nullptr;
     }
 
     void release_device() {
+        stream_wait();
         if (copy_backend) {
             ggml_backend_synchronize(copy_backend);
         }
@@ -384,7 +448,7 @@ struct llama_expert_cache::impl {
             std::fill(L.pending.begin(), L.pending.end(), -1);
             L.g.bank.clear();
             L.g.dev.clear();
-            L.g.slot_of = L.g.mask = L.g.cpu_id = L.g.cnt = L.g.onehot = nullptr;
+            L.g.slot_of = L.g.mask = L.g.cpu_id = L.g.cnt = L.g.onehot = L.g.slot_neg = L.g.id_cached = nullptr;
             L.g.k = 0;
         }
         swaps_pending = false;
@@ -401,7 +465,7 @@ struct llama_expert_cache::impl {
     bool restore_tables() {
         size_t n = 1;
         for (int il : cached_il) {
-            n += 4 + layers[il].pe.size();
+            n += 6 + layers[il].pe.size();
         }
         ggml_init_params ip = { n*ggml_tensor_overhead(), nullptr, true };
         tctx.reset(ggml_init(ip));
@@ -414,6 +478,10 @@ struct llama_expert_cache::impl {
             ggml_format_name(L.g.slot_of, "ecache.slot_of-%d", il);
             ggml_format_name(L.g.mask,    "ecache.mask-%d", il);
             ggml_format_name(L.g.cpu_id,  "ecache.cpu_id-%d", il);
+            L.g.slot_neg  = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+            L.g.id_cached = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_I32, 1, L.n_expert);
+            ggml_format_name(L.g.slot_neg,  "ecache.slot_neg-%d", il);
+            ggml_format_name(L.g.id_cached, "ecache.id_cached-%d", il);
             L.g.cnt = ggml_new_tensor_2d(tctx.get(), GGML_TYPE_F32, 1, L.n_expert);
             ggml_format_name(L.g.cnt, "ecache.cnt-%d", il);
             L.g.n_expert = L.n_expert;
@@ -475,6 +543,7 @@ struct llama_expert_cache::impl {
         }
         released = false;
         gen++;
+        stream_setup();
         return true;
     }
 
@@ -485,6 +554,8 @@ struct llama_expert_cache::impl {
             L.h_slot[e] = s >= 0 ? s : 0;
             L.h_mask[e] = s >= 0 ? 1.0f : 0.0f;
             L.h_cpu[e]  = s >= 0 ? -1 : e;
+            L.h_slot_neg[e]  = s >= 0 ? s : -1;
+            L.h_id_cached[e] = s >= 0 ? e : -1;
         }
         if (!L.g.slot_of) {
             return;
@@ -493,10 +564,14 @@ struct llama_expert_cache::impl {
             ggml_backend_tensor_set_async(dev_backend, L.g.slot_of, L.h_slot.data(), 0, ggml_nbytes(L.g.slot_of));
             ggml_backend_tensor_set_async(dev_backend, L.g.mask,    L.h_mask.data(), 0, ggml_nbytes(L.g.mask));
             ggml_backend_tensor_set_async(dev_backend, L.g.cpu_id,  L.h_cpu.data(),  0, ggml_nbytes(L.g.cpu_id));
+            ggml_backend_tensor_set_async(dev_backend, L.g.slot_neg,  L.h_slot_neg.data(),  0, ggml_nbytes(L.g.slot_neg));
+            ggml_backend_tensor_set_async(dev_backend, L.g.id_cached, L.h_id_cached.data(), 0, ggml_nbytes(L.g.id_cached));
         } else {
             ggml_backend_tensor_set(L.g.slot_of, L.h_slot.data(), 0, ggml_nbytes(L.g.slot_of));
             ggml_backend_tensor_set(L.g.mask,    L.h_mask.data(), 0, ggml_nbytes(L.g.mask));
             ggml_backend_tensor_set(L.g.cpu_id,  L.h_cpu.data(),  0, ggml_nbytes(L.g.cpu_id));
+            ggml_backend_tensor_set(L.g.slot_neg,  L.h_slot_neg.data(),  0, ggml_nbytes(L.g.slot_neg));
+            ggml_backend_tensor_set(L.g.id_cached, L.h_id_cached.data(), 0, ggml_nbytes(L.g.id_cached));
         }
         L.tables_dirty = false;
     }
@@ -763,6 +838,243 @@ struct llama_expert_cache::impl {
         }
     }
 
+    // the stream path (docs/DECISIONS.md 75): the device runs the exchange ops; the exchange memory once (host memory, it
+    // stays across a park and a move: pinned portable, or ours with the CPU as the device)
+    void stream_setup() {
+        stream_ok = false;
+        if (!params.stream) {
+            stream_why = "LLAMA_EXPERT_CACHE_EXEC=split";
+            return;
+        }
+        if (cached_il.empty()) {
+            return;
+        }
+        {
+            ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+            ggml_context_ptr c(ggml_init(ip));
+            ggml_tensor * a = ggml_new_tensor_1d(c.get(), GGML_TYPE_F32, 4);
+            ggml_tensor * w = ggml_new_tensor_1d(c.get(), GGML_TYPE_F32, 1);
+            ggml_host_xchg x = {};
+            ggml_tensor * s = ggml_host_send(c.get(), a, nullptr, nullptr, w, &x);
+            ggml_tensor * r = ggml_host_recv(c.get(), s, nullptr, 4, 1, &x);
+            if (!ggml_backend_supports_op(dev_backend, s) || !ggml_backend_supports_op(dev_backend, r)) {
+                stream_why = std::string(ggml_backend_dev_name(dev)) + " has no host exchange ops";
+                return;
+            }
+        }
+        const auto & hp = model.hparams;
+        const int64_t n_embd = hp.n_embd;
+        const int64_t n_used = hp.n_expert_used_max();
+        if (!xbase) {
+            xtok = llama_expert_cache::max_batch();
+            size_t off = 256; // the epoch first
+            xa.assign(layers.size(), {});
+            auto take = [&](size_t n) { const size_t o = off; off += GGML_PAD(n, 256); return o; };
+            for (int il : cached_il) {
+                xarea & a = xa[il];
+                a.hdr = take(64);
+                a.x   = take(n_embd*xtok*sizeof(float));
+                a.ids = take(n_used*xtok*sizeof(int32_t));
+                a.w   = take(n_used*xtok*sizeof(float));
+                a.res = take(n_embd*xtok*sizeof(float));
+            }
+            xsize = off;
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                xown.assign(xsize + 4096, 0);
+                xbase = (uint8_t *) GGML_PAD((uintptr_t) xown.data(), 4096);
+            } else {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto * alloc_fn = (void * (*)(ggml_backend_dev_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_xchg_alloc");
+                auto * free_fn  = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_xchg_free");
+                xbase = alloc_fn && free_fn ? (uint8_t *) alloc_fn(dev, xsize) : nullptr;
+                xfree = free_fn;
+                if (!xbase) {
+                    stream_why = std::string(ggml_backend_dev_name(dev)) + " gives no exchange memory";
+                    return;
+                }
+            }
+            memset(xbase, 0, xsize);
+            xbuf.reset(ggml_backend_cpu_buffer_from_ptr(xbase, xsize));
+            h_runs.assign(layers.size(), 0);
+            h_skips.assign(layers.size(), 0);
+            h_us.assign(layers.size(), 0.0);
+        }
+        for (int il : cached_il) {
+            const xarea & a = xa[il];
+            ggml_host_xchg & s = layers[il].g.xsend;
+            ggml_host_xchg & r = layers[il].g.xrecv;
+            s = {};
+            r = {};
+            s.base   = r.base  = xbase;
+            s.epoch  = r.epoch = (const uint32_t *) xbase;
+            s.off[0] = (int32_t) a.x;
+            s.off[1] = (int32_t) a.ids;
+            s.off[2] = (int32_t) a.w;
+            s.flag   = (int32_t) a.hdr;
+            r.off[0] = (int32_t) a.res;
+            r.flag   = (int32_t) a.hdr + 4;
+            s.err    = r.err = (int32_t) a.hdr + 8;
+            layers[il].g.x_embd = n_embd;
+            layers[il].g.x_used = n_used;
+        }
+        stream_ok = true;
+        stream_why.clear();
+    }
+
+    void stream_stop() {
+        if (helper.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(hmu);
+                h_quit = true;
+            }
+            hcv.notify_all();
+            helper.join();
+        }
+        if (hcpu) {
+            ggml_backend_free(hcpu);
+            hcpu = nullptr;
+        }
+    }
+
+    void stream_wait() {
+        if (!helper.joinable()) {
+            return;
+        }
+        std::unique_lock<std::mutex> lk(hmu);
+        hcv.wait(lk, [&] { return !h_busy; });
+    }
+
+    // the helper: for each stream layer of the token in order, wait for the device's inputs (the ready flag of this number),
+    // compute the layer's CPU nodes when a selection is not cached, write the result and the done flag
+    void helper_main() {
+        for (;;) {
+            std::vector<hlayer> job;
+            uint32_t ep = 0;
+            {
+                std::unique_lock<std::mutex> lk(hmu);
+                hcv.wait(lk, [&] { return h_quit || h_has_job; });
+                if (h_quit) {
+                    return;
+                }
+                job.swap(h_job);
+                ep = h_epoch;
+                h_has_job = false;
+            }
+            bool timeout = false;
+            for (hlayer & l : job) {
+                const volatile uint32_t * rf = (const volatile uint32_t *) (xbase + l.ready);
+                uint32_t v = 0;
+                const int64_t t0 = ggml_time_us();
+                for (uint64_t n = 1; ; ++n) {
+                    v = *rf;
+                    if ((v >> 1) == ep) {
+                        break;
+                    }
+                    if ((n & 255) == 0) {
+                        if (n > (1u << 16)) {
+                            std::this_thread::yield();
+                        }
+                        if (ggml_time_us() - t0 > 30000000) {
+                            timeout = true;
+                            break;
+                        }
+                    }
+                    EC_PAUSE();
+                }
+                if (timeout) {
+                    break;
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (v & 1) {
+                    const int64_t t1 = ggml_time_us();
+                    ggml_backend_graph_compute(hcpu, l.gf);
+                    memcpy(xbase + l.res, l.out->data, ggml_nbytes(l.out));
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *(volatile uint32_t *) (xbase + l.done) = ep;
+                    h_runs[l.il]++;
+                    h_us[l.il] += (double) (ggml_time_us() - t1);
+                } else {
+                    h_skips[l.il]++;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(hmu);
+                h_timeouts += timeout;
+                h_busy = false;
+            }
+            hcv.notify_all();
+        }
+    }
+
+    void stream_begin(llama_ec_stream_graph & sg, int n_threads) {
+        if (sg.layers.empty() || !xbase) {
+            return;
+        }
+        stream_wait();
+        // a wait of the device that timed out (its layer's CPU side was zero), or the helper's: the split path from the next
+        // graph on
+        int n_err = 0;
+        for (int il : cached_il) {
+            volatile uint32_t * err = (volatile uint32_t *) (xbase + xa[il].hdr + 8);
+            if (*err) {
+                n_err++;
+                *err = 0;
+            }
+        }
+        if ((n_err > 0 || h_timeouts > 0) && !h_failed) {
+            h_failed = true;
+            gen++;
+            LLAMA_LOG_ERROR("%s: expert cache: the stream path failed (%d device waits and %llu helper waits timed out): the split path "
+                "from now on; the tokens computed meanwhile lack the CPU part of their MoE layers\n", __func__, n_err,
+                (unsigned long long) h_timeouts);
+        }
+        if (!sg.alloc) {
+            for (const llama_ec_stream_layer & l : sg.layers) {
+                const xarea & a = xa[l.il];
+                GGML_ASSERT(ggml_backend_tensor_alloc(xbuf.get(), l.x,   xbase + a.x)   == GGML_STATUS_SUCCESS);
+                GGML_ASSERT(ggml_backend_tensor_alloc(xbuf.get(), l.ids, xbase + a.ids) == GGML_STATUS_SUCCESS);
+                GGML_ASSERT(ggml_backend_tensor_alloc(xbuf.get(), l.w,   xbase + a.w)   == GGML_STATUS_SUCCESS);
+            }
+            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+            if (!ga || !ggml_gallocr_alloc_graph(ga, sg.gf)) {
+                GGML_ABORT("expert cache: allocating the CPU side of the stream path failed");
+            }
+            sg.alloc = std::shared_ptr<void>(ga, [](void * p) { ggml_gallocr_free((ggml_gallocr_t) p); });
+        }
+        if (!hcpu) {
+            ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            hcpu = cpu ? ggml_backend_dev_init(cpu, nullptr) : nullptr;
+            GGML_ASSERT(hcpu && "expert cache: no CPU backend for the helper");
+            hset_threads = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), "ggml_backend_set_n_threads");
+        }
+        const int nt = params.cpu_threads > 0 ? params.cpu_threads : std::max(1, n_threads);
+        if (nt != h_threads && hset_threads) {
+            hset_threads(hcpu, nt);
+            h_threads = nt;
+        }
+        if (!helper.joinable()) {
+            helper = std::thread([this] { helper_main(); });
+        }
+        epoch = epoch % 0x7fffffffu + 1;
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile uint32_t *) xbase = epoch;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        std::vector<hlayer> job;
+        job.reserve(sg.layers.size());
+        for (const llama_ec_stream_layer & l : sg.layers) {
+            const xarea & a = xa[l.il];
+            job.push_back({ l.il, l.gf, l.out, a.hdr, a.hdr + 4, a.res });
+        }
+        {
+            std::lock_guard<std::mutex> lk(hmu);
+            h_job.swap(job);
+            h_epoch   = epoch;
+            h_has_job = true;
+            h_busy    = true;
+        }
+        hcv.notify_all();
+    }
+
     // the counters' expected hit share (the cached experts' part of all), and the prompt's mixed path by it
     bool update_prefill() {
         double hit = 0, all = 0;
@@ -1004,6 +1316,36 @@ const llama_expert_cache_layer * llama_expert_cache::graph_layer(int il, int64_t
     return &pimpl->layers[il].g;
 }
 
+const llama_expert_cache_layer * llama_expert_cache::prompt_layer(int il, int64_t n_tokens) const {
+    const auto & P = *pimpl;
+    if (P.released || !P.params.prompt_banks || il < 0 || il >= (int) P.layers.size() || !P.layers[il].ok ||
+            P.layers[il].k == 0 || n_tokens <= max_batch() || P.prefill_on) {
+        return nullptr;
+    }
+    return &P.layers[il].g;
+}
+
+bool llama_expert_cache::stream(int64_t n_tokens) const {
+    const auto & P = *pimpl;
+    return P.stream_ok && !P.h_failed && !P.released && n_tokens > 0 && n_tokens <= P.xtok && n_tokens <= max_batch();
+}
+
+const char * llama_expert_cache::stream_off() const {
+    const auto & P = *pimpl;
+    if (P.stream_ok && !P.h_failed) {
+        return "";
+    }
+    return P.h_failed ? "it failed (a wait timed out)" : P.stream_why.c_str();
+}
+
+void llama_expert_cache::stream_begin(llama_ec_stream_graph & sg, int n_threads) {
+    pimpl->stream_begin(sg, n_threads);
+}
+
+void llama_expert_cache::stream_wait() {
+    pimpl->stream_wait();
+}
+
 uint64_t llama_expert_cache::generation() const { return pimpl->gen; }
 size_t llama_expert_cache::bytes() const { return pimpl->bytes(); }
 size_t llama_expert_cache::max_bytes() const { return pimpl->max_bytes(); }
@@ -1072,7 +1414,12 @@ bool llama_expert_cache::restore(ggml_backend_t dev_backend) {
 bool llama_expert_cache::released() const { return pimpl->released; }
 
 bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
-    if (!generation || pimpl->cached_il.empty()) {
+    if (pimpl->cached_il.empty()) {
+        return false;
+    }
+    if (!generation) {
+        // the prompt: its large batches on the old path unless the mixed path takes them, the small ones (its tail) mixed
+        (n_tokens > max_batch() && !pimpl->prefill_on ? pimpl->r_pp_old : pimpl->r_pp_mixed) += n_tokens;
         return false;
     }
     pimpl->win_tokens += n_tokens;
@@ -1176,18 +1523,31 @@ std::vector<int> llama_expert_cache::cached(int il) const {
 
 void llama_expert_cache::report(int slot, int task) {
     auto & P = *pimpl;
-    if (P.cached_il.empty() || P.r_tokens == 0) {
+    if (P.cached_il.empty() || (P.r_tokens == 0 && P.r_pp_old == 0 && P.r_pp_mixed == 0)) {
         return;
     }
     P.read_counts(); // the window still open
+    // the helper's counts (the stream path), with the helper idle
+    P.stream_wait();
+    for (int il : P.cached_il) {
+        if ((size_t) il < P.h_runs.size()) {
+            auto & L = P.layers[il];
+            L.r_cpu_runs  += P.h_runs[il];
+            L.r_cpu_skips += P.h_skips[il];
+            L.r_helper_us += P.h_us[il];
+            P.h_runs[il] = P.h_skips[il] = 0;
+            P.h_us[il] = 0.0;
+        }
+    }
     uint64_t tot = 0, hit = 0, sw = 0, swb = 0, runs = 0, skips = 0, pp_sel = 0, pp_cpu = 0;
+    double helper_us = 0;
     double cpu = 0, gpu = 0, cpy = 0;
     uint64_t timed = 0;
     for (int il : P.cached_il) {
         auto & L = P.layers[il];
         const uint64_t lt = L.r_total + L.win_total, lh = L.r_hit + L.win_hit;
         tot += lt; hit += lh; sw += L.r_swaps; swb += L.r_swap_bytes;
-        runs += L.r_cpu_runs; skips += L.r_cpu_skips; pp_sel += L.r_pp_sel; pp_cpu += L.r_pp_cpu;
+        runs += L.r_cpu_runs; skips += L.r_cpu_skips; pp_sel += L.r_pp_sel; pp_cpu += L.r_pp_cpu; helper_us += L.r_helper_us;
         if (L.r_timed > 0) {
             cpu += L.r_cpu_us / L.r_timed; gpu += L.r_gpu_us / L.r_timed; cpy += L.r_copy_us / L.r_timed;
             timed = std::max(timed, L.r_timed);
@@ -1201,16 +1561,34 @@ void llama_expert_cache::report(int slot, int task) {
         L.r_total = L.r_hit = L.r_swaps = L.r_swap_bytes = L.r_timed = L.r_timed_skips = 0;
         L.r_cpu_us = L.r_gpu_us = L.r_copy_us = 0;
         L.r_cpu_runs = L.r_cpu_skips = L.r_pp_sel = L.r_pp_cpu = 0;
+        L.r_helper_us = 0;
         L.t_total += L.win_total; L.t_hit += L.win_hit;
         L.win_total = L.win_hit = 0; // the open window's counts stay in win_sel for its decay, its hit share is reported here
     }
+    // the prompt: the tokens of its large batches on the old path (op offload) and of the batches on the mixed path
+    std::string pp;
+    if (P.r_pp_old > 0) {
+        pp = format("%llu tokens on the old path (op offload; %s)", (unsigned long long) P.r_pp_old,
+            P.params.prompt_banks ? "the cached experts read from the banks, the others uploaded" : "the cached experts copied into the upload");
+    }
+    if (P.r_pp_mixed > 0) {
+        pp += format("%s%llu tokens on the mixed path (%s)%s", pp.empty() ? "" : ", ", (unsigned long long) P.r_pp_mixed,
+            P.prefill_on ? "the expected hit" : "batches of up to 31 tokens",
+            pp_sel ? format(", hit %.1f%% of %llu selections", 100.0*(pp_sel - pp_cpu)/pp_sel, (unsigned long long) pp_sel).c_str() : "");
+    }
+    if (pp.empty()) {
+        pp = "none";
+    }
+    const bool stream = P.stream_ok && !P.h_failed;
     LLAMA_LOG_INFO("expert_cache: slot %d, task %d: summary: %llu tokens in %llu windows, hit %.1f%% of %llu selections, %llu swaps (%.1f MiB), "
-        "cache %.0f MiB; the CPU side skipped in %.1f%% of the mixed layer tokens (%llu of %llu); prompt: %s\n", slot, task,
+        "cache %.0f MiB; generation on the %s path%s, the CPU side skipped in %.1f%% of the mixed layer tokens (%llu of %llu)%s; prompt: %s "
+        "(the mixed path above an expected hit of %.0f%%: %s, now %.1f%%)\n", slot, task,
         (unsigned long long) P.r_tokens, (unsigned long long) P.r_windows, tot ? 100.0*hit/tot : 0.0, (unsigned long long) tot,
-        (unsigned long long) sw, swb / 1048576.0, P.bytes() / 1048576.0, runs + skips ? 100.0*skips/(runs + skips) : 0.0,
-        (unsigned long long) skips, (unsigned long long) (runs + skips),
-        pp_sel ? format("the mixed path, hit %.1f%% of %llu selections", 100.0*(pp_sel - pp_cpu)/pp_sel, (unsigned long long) pp_sel).c_str() :
-            (P.prefill_on ? "the mixed path" : format("the old path (expected hit %.1f%%)", 100.0*P.exp_hit).c_str()));
+        (unsigned long long) sw, swb / 1048576.0, P.bytes() / 1048576.0, stream ? "stream" : "split",
+        stream ? "" : format(" (%s)", P.h_failed ? "the stream path failed" : P.stream_why.c_str()).c_str(),
+        runs + skips ? 100.0*skips/(runs + skips) : 0.0, (unsigned long long) skips, (unsigned long long) (runs + skips),
+        helper_us > 0 && P.r_tokens > 0 ? format(", the helper %.2f ms per token on the CPU", helper_us / 1000.0 / P.r_tokens).c_str() : "",
+        pp.c_str(), 100.0*P.params.prefill_min_hit, P.params.prefill ? "on" : "off (LLAMA_EXPERT_CACHE_PREFILL)", 100.0*P.exp_hit);
     if (timed) {
         // the timed token (each split on its own, synchronously): where its time goes
         const auto & bd = P.bd;
@@ -1226,6 +1604,7 @@ void llama_expert_cache::report(int slot, int task) {
             P.g_pairs, P.tok_wall_us / 1000.0);
     }
     P.r_tokens = P.r_windows = 0;
+    P.r_pp_old = P.r_pp_mixed = 0;
     P.timing_next = true; // the first generated token of the next request
     P.pair_cpu_us = P.pair_dev_us = P.pair_copy_us = 0;
 }

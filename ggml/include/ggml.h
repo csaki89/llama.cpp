@@ -606,6 +606,9 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_HOST_SEND, // dual-buffer fork: the host exchange (ggml_host_send, ggml_host_recv)
+        GGML_OP_HOST_RECV,
+
         GGML_OP_COUNT,
     };
 
@@ -1524,6 +1527,42 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // a MUL_MAT_ID whose ids may hold -1: the backends that take a -1 into account only when told (CUDA/HIP) read this mark,
+    // the others skip a -1 anyway (dual-buffer fork, the expert cache's prompt path)
+    GGML_API void ggml_mul_mat_id_set_skips(struct ggml_tensor * a);
+    GGML_API bool ggml_mul_mat_id_get_skips(const struct ggml_tensor * a);
+
+    // host exchange (dual-buffer fork, the expert cache's CPU helper): a device writes tensors into host memory it addresses
+    // with the same pointer (pinned, fine-grained) and raises a flag; a host thread computes with them and raises another
+    // flag; the device waits for that one in its own queue, with no host synchronization and no split
+    struct ggml_host_xchg {
+        void           * base;   // the exchange area (host memory, the device uses the same pointer)
+        const uint32_t * epoch;  // the number of the current graph, set by the host before it starts (host memory too)
+        int32_t          off[3]; // send: where each source goes in base; recv: off[0] is the result
+        int32_t          flag;   // send: the ready flag (2*epoch + 1 with work, 2*epoch without); recv: the done flag (= epoch)
+        int32_t          err;    // recv: set to 1 when the wait timed out (the result is zero then)
+    };
+
+    // a, b, c (c may be NULL): contiguous, copied whole to base + off[i]; work: an F32 scalar, the flag says work if > 0.5
+    // (NULL: always work); the result is I32 [1]: 1 with work, 0 without (what host_recv reads on the device)
+    GGML_API struct ggml_tensor * ggml_host_send(
+            struct ggml_context         * ctx,
+            struct ggml_tensor          * a,
+            struct ggml_tensor          * b,
+            struct ggml_tensor          * c,
+            struct ggml_tensor          * work,
+            const struct ggml_host_xchg * x);
+
+    // the result F32 [ne0, ne1]: read from base + off[0] once the done flag equals the epoch, or zeros when sent says no work
+    // (no wait); after: any tensor that must be computed before (the device's own part, queued ahead of the wait), or NULL
+    GGML_API struct ggml_tensor * ggml_host_recv(
+            struct ggml_context         * ctx,
+            struct ggml_tensor          * sent,
+            struct ggml_tensor          * after,
+            int64_t                       ne0,
+            int64_t                       ne1,
+            const struct ggml_host_xchg * x);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

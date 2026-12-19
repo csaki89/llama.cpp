@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-expert-cache.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -992,6 +993,9 @@ public:
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
+    // the expert cache's stream path: the CPU side of its mixed layers (computed by the cache's helper thread)
+    llama_ec_stream_graph ec_stream;
+
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
@@ -1094,6 +1098,9 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    // the expert cache's stream path: the CPU side of a MoE layer is built into this graph instead of gf
+    mutable ggml_cgraph * gf_side = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
@@ -1243,7 +1250,9 @@ struct llm_graph_context {
                    float   post_exp_norm_eps = 1e-5f) const;
 
     // the expert cache data of a MoE layer for the mixed path, nullptr for the old path (a reason is logged once)
-    const llama_expert_cache_layer * build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws) const;
+    // the layer's mixed path (or with prompt: the banks of the prompt's old path), nullptr if it runs the old way
+    const llama_expert_cache_layer * build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws,
+            bool prompt = false) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     ggml_tensor * build_moe_cache_slots(

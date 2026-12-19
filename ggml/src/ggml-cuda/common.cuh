@@ -1328,6 +1328,7 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    int64_t n_ops = 0; // dual-buffer fork: the ops captured (a launch of its instances runs them)
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -1513,6 +1514,11 @@ struct ggml_backend_cuda_context {
         int64_t graph_replay = 0, graph_capture = 0, graph_direct = 0, graph_instantiate = 0, graph_update = 0, graph_update_fail = 0;
         int64_t pool_malloc = 0, pool_malloc_bytes = 0, pool_flush = 0, pool_free = 0;
     } counters;
+
+    // dual-buffer fork: cumulative op counts (ggml_backend_get_op_counts)
+    struct op_counts_t {
+        int64_t ops = 0, launches = 0, graph_launches = 0;
+    } op_counts;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

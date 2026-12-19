@@ -29,8 +29,13 @@ struct llama_expert_cache_params {
     size_t      step_bytes = (size_t) 256 << 20; // LLAMA_EXPERT_CACHE_STEP_MIB: a resize grows only by this much or more, a shrink frees at least this much
     int         log_every = 1;     // LLAMA_EXPERT_CACHE_LOG: a window line every N windows (0 = none)
     bool        overlap   = true;  // LLAMA_EXPERT_CACHE_OVERLAP: the device side in a split of its own, queued before the CPU side
-    bool        prefill   = true;  // LLAMA_EXPERT_CACHE_PREFILL: large batches take the mixed path too ...
+    bool        prefill   = false; // LLAMA_EXPERT_CACHE_PREFILL: large batches take the mixed path too ...
     float       prefill_min_hit = 0.8f; // LLAMA_EXPERT_CACHE_PREFILL_MIN_HIT: ... when the counters' expected hit share is this or more
+    bool        stream    = true;  // LLAMA_EXPERT_CACHE_EXEC: stream (the device runs the token in its queue, a host thread
+                                   // computes the CPU side and the device waits for it in memory) or split (the scheduler's splits)
+    bool        prompt_banks = true; // LLAMA_EXPERT_CACHE_PROMPT_BANKS: the old path of the prompt reads the cached experts from
+                                     // the banks and uploads the others only (0: copies the cached ones into the upload)
+    int         cpu_threads = 0;   // LLAMA_EXPERT_CACHE_CPU_THREADS: the threads of the CPU side in generation (0: the context's)
 
     static llama_expert_cache_params from_env();
     // LLAMA_EXPERT_CACHE: on unless "0" (the old whole-layer placement)
@@ -47,6 +52,15 @@ struct llama_expert_cache_layer {
     ggml_tensor * slot_of = nullptr; // I32 [1, n_expert]
     ggml_tensor * mask    = nullptr; // F32 [1, n_expert]
     ggml_tensor * cpu_id  = nullptr; // I32 [1, n_expert]
+    // the prompt's old path: the slot of a cached expert, -1 for the others; the expert id of a cached expert, -1 for the
+    // others (its biases)
+    ggml_tensor * slot_neg  = nullptr; // I32 [1, n_expert]
+    ggml_tensor * id_cached = nullptr; // I32 [1, n_expert]
+
+    // the stream path (generation): the layer's exchange with the cache's helper thread (send, receive)
+    ggml_host_xchg xsend = {};
+    ggml_host_xchg xrecv = {};
+    int64_t x_embd = 0, x_used = 0; // what an exchange area holds per token (0: no exchange)
 
     // device banks of the cached experts, by model tensor (gate, up, down, gate_up), [ne0, ne1, k]
     std::map<const ggml_tensor *, ggml_tensor *> bank;
@@ -62,6 +76,8 @@ struct llama_expert_cache_layer {
     ggml_backend_t backend = nullptr; // the device side
 };
 
+struct llama_ec_stream_graph;
+
 class llama_expert_cache {
 public:
     // dev_backend: the device backend the non-expert part runs on; model_id: the trace model id (statistics file name)
@@ -74,6 +90,20 @@ public:
 
     // the layer's mixed-path data for an ubatch of n_tokens, nullptr if the layer runs the old way
     const llama_expert_cache_layer * graph_layer(int il, int64_t n_tokens) const;
+
+    // the layer's banks for the prompt's old path (a large batch: the cached experts read from the banks, the others uploaded),
+    // nullptr if none (no cached expert, LLAMA_EXPERT_CACHE_PROMPT_BANKS=0, or the mixed path takes the batch)
+    const llama_expert_cache_layer * prompt_layer(int il, int64_t n_tokens) const;
+
+    // the stream path takes an ubatch of n_tokens (generation): the device runs the CPU side's exchange
+    bool stream(int64_t n_tokens) const;
+    // why the stream path is off ("" when on)
+    const char * stream_off() const;
+    // before the compute of a graph with stream layers: the helper's previous token done, the CPU graph allocated, the next
+    // number, the helper started; n_threads: the context's threads
+    void stream_begin(llama_ec_stream_graph & sg, int n_threads);
+    // wait until the helper is idle (before a graph is rebuilt, a sync)
+    void stream_wait();
 
     // a layer the graph runs the old way although it is cached: the reason, once per layer
     void warn_once(int il, const char * why) const;
@@ -146,3 +176,24 @@ private:
 };
 
 using llama_expert_cache_ptr = std::unique_ptr<llama_expert_cache>;
+
+// the stream path (docs/DECISIONS.md 75): the CPU side of the mixed layers, built with the graph into a graph of its own (in
+// the graph's context); the cache's helper thread computes a layer's nodes when the device has written its inputs
+#define LLAMA_EC_STREAM_NODES 256 // the nodes of a layer's CPU side at most
+struct llama_ec_stream_layer {
+    int il = -1;
+    ggml_cgraph * gf = nullptr; // its CPU nodes
+    ggml_tensor * x = nullptr, * ids = nullptr, * w = nullptr, * out = nullptr;
+};
+
+struct llama_ec_stream_graph {
+    ggml_cgraph * gf = nullptr; // the CPU nodes of every stream layer (their allocation)
+    std::vector<llama_ec_stream_layer> layers;
+    std::shared_ptr<void> alloc; // the CPU allocation of its nodes (made by the cache before the first compute)
+
+    void clear() {
+        gf = nullptr;
+        layers.clear();
+        alloc.reset();
+    }
+};

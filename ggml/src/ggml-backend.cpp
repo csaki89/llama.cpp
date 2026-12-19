@@ -2382,7 +2382,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     if (sched->overlap_times) {
         sched->overlap_times->clear();
     }
-    const bool timed = overlap && sched->overlap_timed;
+    // timed: also without the overlap (a graph with no pairs, the old placement)
+    const bool timed = sched->overlap_timed && !sched->callback_eval && !profile;
     memset(&sched->breakdown, 0, sizeof(sched->breakdown));
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2890,6 +2891,29 @@ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     return sched->n_splits;
 }
 
+int ggml_backend_sched_get_n_ops(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    const int b = ggml_backend_sched_backend_id(sched, backend);
+    if (b < 0) {
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < sched->n_splits; i++) {
+        const struct ggml_backend_sched_split * split = &sched->splits[i];
+        if (split->backend_id != b) {
+            continue;
+        }
+        for (int j = 0; j < split->graph.n_nodes; j++) {
+            const struct ggml_tensor * t = split->graph.nodes[j];
+            if (!ggml_is_empty(t) && t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE &&
+                    t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_copies;
@@ -2963,7 +2987,7 @@ void ggml_backend_sched_set_profile(ggml_backend_sched_t sched, int n, const cha
 void ggml_backend_sched_set_overlap(ggml_backend_sched_t sched, bool enable, bool timed) {
     GGML_ASSERT(sched);
     sched->overlap       = enable;
-    sched->overlap_timed = enable && timed;
+    sched->overlap_timed = timed;
 }
 
 void ggml_backend_sched_split_before(ggml_backend_sched_t sched, struct ggml_tensor * node) {
