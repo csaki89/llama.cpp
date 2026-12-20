@@ -767,6 +767,96 @@ static void test_stage(const std::string & path, bool gpu, int n_layer_model) {
     set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", nullptr);
 }
 
+// the prompt's ubatch (docs/DECISIONS.md 78): a 600-token prompt in one batch with n_ubatch 64; with room it runs in one
+// ubatch of 768, with LLAMA_EXPERT_CACHE_PROMPT_UBATCH=128 in five, with a tight budget in smaller ones (a line says why);
+// the logits against the old placement (the same prompt, the cache off)
+// where: 0 the experts in host memory (the cache's placement), 1 every weight on the GPU, 2 every weight on the CPU
+static bool run_ubatch(const std::string & path, std::vector<float> & logits, int where = 0) {
+    llama_model_params mp = llama_model_default_params();
+    static const llama_model_tensor_buft_override ovr[] = {
+        { "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    mp.n_gpu_layers          = where == 2 ? 0 : 99;
+    mp.tensor_buft_overrides = where == 0 ? ovr : nullptr;
+    mp.use_extra_bufts       = true;
+    mp.dual_buffer           = true;
+    mp.load_mode             = LLAMA_LOAD_MODE_NONE;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    if (!model) {
+        return false;
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 1024;
+    cp.n_ctx_init      = 256;  // a dynamic KV: the zones' budget
+    cp.n_batch         = 1024;
+    cp.n_ubatch        = 64;
+    cp.n_threads       = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    bool ok = ctx != nullptr && run_request(ctx, 600, 3, 0, logits);
+    if (ok) {
+        llama_expert_cache_report(ctx, 0, 1);
+    }
+    llama_free(ctx);
+    llama_model_free(model);
+    return ok;
+}
+
+static void test_prompt_ubatch(const std::string & path) {
+    std::vector<float> ref, ref_dev;
+    set_env("LLAMA_EXPERT_CACHE", "0");
+    CHECK(run_ubatch(path, ref), "ubatch: the run without the cache");
+    std::vector<float> ref_cpu;
+    CHECK(run_ubatch(path, ref_dev, 1), "ubatch: the run with the experts on the GPU");
+    CHECK(run_ubatch(path, ref_cpu, 2), "ubatch: the run on the CPU");
+    set_env("LLAMA_EXPERT_CACHE", nullptr);
+    // the GPU's own difference: the cached experts and the prompt run on it; with a tight budget the zones move layers and
+    // the K/V to the CPU too: the difference of the CPU's numbers
+    const double tol       = 1e-3*std::max(1.0, max_abs(ref)) + 1.25*max_diff(ref, ref_dev);
+    const double tol_tight = tol + 1.25*max_diff(ref, ref_cpu);
+    struct c { const char * headroom; const char * cap; const char * want; };
+    const c cases[] = {
+        { "64", nullptr, "the prompt of 600 tokens in ubatches of 768 tokens (1 ubatches" },
+        { "64", "128",   "the prompt of 600 tokens in ubatches of 128 tokens (5 ubatches" },
+        { "1",  nullptr, "; no room for 768: " },
+    };
+    for (const auto & k : cases) {
+        set_env("LLAMA_ZONES_HEADROOM_MIB", k.headroom);
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", k.cap);
+        std::vector<float> got;
+        log_text.clear();
+        CHECK(run_ubatch(path, got), "ubatch, budget %s MiB, cap %s: the run", k.headroom, k.cap ? k.cap : "-");
+        const double d = max_diff(ref, got);
+        const size_t p0 = log_text.find("the prompt of 600 tokens");
+        const std::string line = p0 == std::string::npos ? "" : log_text.substr(p0, log_text.find('\n', p0) - p0);
+        printf("ubatch, budget %s MiB, cap %s: max |logit difference| %.3g (tolerance %.3g); %s\n", k.headroom, k.cap ? k.cap : "-", d,
+            tol, line.c_str());
+        if (strcmp(k.headroom, "1") == 0) {
+            // no room: the prompt as before (the same ubatches and path as the reference: its logits), the generated tokens
+            // with every expert cached on the device (that path's own numbers, test_mixed); against the same budget with the
+            // adaptive ubatch off: the same numbers
+            const std::vector<float> pr(got.begin(), got.begin() + std::min<size_t>(got.size(), n_vocab));
+            const std::vector<float> pr_ref(ref.begin(), ref.begin() + std::min<size_t>(ref.size(), n_vocab));
+            const double dp = max_diff(pr_ref, pr);
+            set_env("LLAMA_EXPERT_CACHE_PROMPT_ADAPT", "0");
+            std::vector<float> ab;
+            CHECK(run_ubatch(path, ab), "ubatch, no room: the run with the adaptive ubatch off");
+            set_env("LLAMA_EXPERT_CACHE_PROMPT_ADAPT", nullptr);
+            const double dab = max_diff(ab, got);
+            printf("ubatch, no room: the prompt's logits %.3g from the reference (tolerance %.3g), all %.3g from the adaptive ubatch off\n",
+                dp, tol_tight, dab);
+            CHECK(dp <= tol_tight, "ubatch, no room: the prompt's logits differ by %.3g > %.3g", dp, tol_tight);
+            CHECK(dab <= 1e-3*std::max(1.0, max_abs(ref)), "ubatch, no room: %.3g from the adaptive ubatch off", dab);
+        } else {
+            CHECK(d <= tol, "ubatch, budget %s MiB: the logits differ by %.3g > %.3g", k.headroom, d, tol);
+        }
+        CHECK(log_text.find(k.want) != std::string::npos, "ubatch, budget %s MiB, cap %s: %s", k.headroom, k.cap ? k.cap : "-", k.want);
+    }
+    set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+}
+
 int main() {
     test_policy();
 
@@ -792,6 +882,12 @@ int main() {
         return 1;
     }
 
+    // TEST_EXPERT_CACHE_ONLY=ubatch: the prompt ubatch part only (a test aid)
+    if (getenv("TEST_EXPERT_CACHE_ONLY") && strcmp(getenv("TEST_EXPERT_CACHE_ONLY"), "ubatch") == 0) {
+        test_prompt_ubatch(path_deep);
+        llama_backend_free();
+        return n_fail > 0 ? 1 : 0;
+    }
     set_env("LLAMA_TEST_DUAL_CPU_HOST", "1");
     test_mixed(path, dir, false);
     test_stage(path_deep, false, n_layer_deep);
@@ -805,6 +901,7 @@ int main() {
     if (has_gpu) {
         test_mixed(path, dir, true);
         test_stage(path_deep, true, n_layer_deep);
+        test_prompt_ubatch(path_deep);
     } else {
         printf("no GPU in this build: the GPU part is skipped\n");
     }

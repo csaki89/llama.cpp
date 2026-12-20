@@ -2242,7 +2242,26 @@ static void llama_null_log_callback(enum ggml_log_level level, const char * text
         fprintf(stderr, "%s", text);
         return;
     }
+    // dual-buffer fork (docs/DECISIONS.md 78): with the expert cache or the op profile asked for, their lines pass without -v (the
+    // cache's state, size, path and prompt staging per run; the op profile), as the app's runner logs them
+    static const bool keep = (getenv("LLAMA_BENCH_EXPERT_CACHE") && atoi(getenv("LLAMA_BENCH_EXPERT_CACHE")) != 0) ||
+        getenv("LLAMA_OP_PROFILE") != nullptr;
+    if (keep && text && (strstr(text, "op_profile:") || strstr(text, "expert cache") || strstr(text, "expert_cache") ||
+            strstr(text, "the prompt of ") || strstr(text, "runtime temporaries"))) {
+        fprintf(stderr, "%s", text);
+    }
     (void) user_data;
+}
+
+// dual-buffer fork: the expert cache's report of a run (as the app's runner at the end of a request: its size, the path of the
+// generation, the prompt's staging), and the op profile asked for again for the next run
+static void llama_bench_ecache_report(llama_context * ctx, int idx, int run) {
+    static const bool on = (getenv("LLAMA_BENCH_EXPERT_CACHE") && atoi(getenv("LLAMA_BENCH_EXPERT_CACHE")) != 0) ||
+        getenv("LLAMA_OP_PROFILE") != nullptr;
+    if (on) {
+        llama_synchronize(ctx);
+        llama_expert_cache_report(ctx, idx, run);
+    }
 }
 
 static std::unique_ptr<printer> create_printer(output_formats format) {
@@ -2455,6 +2474,7 @@ int llama_bench(int argc, char ** argv) {
                     exit(1);
                 }
             }
+            llama_bench_ecache_report(ctx, params_idx, -1); // the warmup
         }
 
         for (int i = 0; i < params.reps; i++) {
@@ -2528,6 +2548,7 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            llama_bench_ecache_report(ctx, params_idx, i);
         }
 
         if (p) {

@@ -625,6 +625,16 @@ int ggml_cuda_graph_max_instances() {
 static std::mutex                                ggml_cuda_buf_reg_mtx;
 static std::unordered_set<ggml_backend_buffer_t> ggml_cuda_buf_reg[GGML_CUDA_MAX_DEVICES];
 
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 78): the device memory every pool of the process holds on a device (its
+// temporaries and cached buffers), the device's internal memory for the zones' budget (ggml_backend_dev_pool_memory)
+static std::atomic<int64_t> ggml_cuda_pool_dev_bytes[GGML_CUDA_MAX_DEVICES];
+
+static void ggml_cuda_pool_dev_add(int device, int64_t bytes) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        ggml_cuda_pool_dev_bytes[device] += bytes;
+    }
+}
+
 // #define DEBUG_CUDA_MALLOC
 
 // buffer pool for cuda (legacy)
@@ -658,6 +668,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
                 pool_size -= b.size;
+                ggml_cuda_pool_dev_add(device, -(int64_t) b.size);
                 b.ptr  = nullptr;
                 b.size = 0;
             }
@@ -739,6 +750,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        ggml_cuda_pool_dev_add(device, (int64_t) look_ahead_size);
         ctx.counters.pool_malloc++;
         ctx.counters.pool_malloc_bytes += (int64_t) look_ahead_size;
         ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_POOL_N, 1);
@@ -764,6 +776,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        ggml_cuda_pool_dev_add(device, -(int64_t) size);
         invalidate_cuda_graphs();
         ctx.counters.pool_free++;
     }
@@ -806,6 +819,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 #endif
             CU_CHECK(cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE));
         }
+        ggml_cuda_pool_dev_add(device, -(int64_t) pool_size);
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -893,6 +907,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            ggml_cuda_pool_dev_add(device, (int64_t) reserve_size);
             ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_POOL_N, 1);
             ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_POOL_BYTES, (int64_t) reserve_size);
             ggml_cuda_rebuild_add(device, GGML_CUDA_REBUILD_POOL_US, ggml_time_us() - t_grow);
@@ -8153,6 +8168,13 @@ static int ggml_backend_cuda_op_timing_get(ggml_backend_t backend,
     return (int) t.recs.size();
 }
 
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 78): the device memory the pools of the process hold on the device now
+static size_t ggml_backend_cuda_dev_pool_memory(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    const int64_t b = dctx->device >= 0 && dctx->device < GGML_CUDA_MAX_DEVICES ? ggml_cuda_pool_dev_bytes[dctx->device].load() : 0;
+    return b > 0 ? (size_t) b : 0;
+}
+
 // dual-buffer fork: the exchange memory of the host exchange (ggml_host_send, ggml_host_recv) for a device
 static void * ggml_backend_cuda_host_xchg_alloc(ggml_backend_dev_t dev, size_t size) {
     const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
@@ -8215,6 +8237,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_state") == 0) {
         return (void *)ggml_backend_cuda_get_state;
+    }
+    if (strcmp(name, "ggml_backend_dev_pool_memory") == 0) {
+        return (void *)ggml_backend_cuda_dev_pool_memory;
     }
     if (strcmp(name, "ggml_backend_op_timing_set") == 0) {
         return (void *)ggml_backend_cuda_op_timing_set;

@@ -1523,6 +1523,213 @@ void llama_context::ecache_stage_step(uint32_t n_tokens) {
     }
 }
 
+// the runtime temporaries of a device op (docs/DECISIONS.md 78): an upper bound of what the CUDA/HIP backend takes from its
+// pool while it runs the op (the matmuls' quantized activations or their f16 copies for BLAS and the result, the rows of a
+// mul_mat_id sorted by expert, the flash attention partials and its K/V converted to f16)
+static size_t llama_rt_node_bytes(const ggml_tensor * t) {
+    switch (t->op) {
+        case GGML_OP_MUL_MAT: {
+            const ggml_tensor * w = t->src[0];
+            const ggml_tensor * x = t->src[1];
+            if (!w || !x) {
+                return 0;
+            }
+            const size_t rows = (size_t) (x->ne[1]*x->ne[2]*x->ne[3]);
+            const size_t k    = (size_t) x->ne[0];
+            const size_t q    = rows*GGML_PAD(k, 512)*9/8 + 65536;
+            const size_t f    = rows*k*2 + rows*(size_t) w->ne[1]*4;
+            return std::max(q, f);
+        }
+        case GGML_OP_MUL_MAT_ID: {
+            const ggml_tensor * w   = t->src[0];
+            const ggml_tensor * x   = t->src[1];
+            const ggml_tensor * ids = t->src[2];
+            if (!w || !x || !ids) {
+                return 0;
+            }
+            const size_t rows = (size_t) (ids->ne[0]*ids->ne[1]);
+            const size_t k    = (size_t) x->ne[0];
+            const size_t q    = rows*GGML_PAD(k, 512)*9/8 + rows*16 + 65536;
+            const size_t f    = rows*k*6 + rows*(size_t) w->ne[1]*4;
+            return std::max(q, f);
+        }
+        case GGML_OP_FLASH_ATTN_EXT: {
+            size_t r = 2*ggml_nbytes(t);
+            for (int i = 1; i <= 2; ++i) {
+                if (t->src[i] && t->src[i]->type != GGML_TYPE_F16) {
+                    r += (size_t) ggml_nelements(t->src[i])*2;
+                }
+            }
+            return r;
+        }
+        default:
+            return 0;
+    }
+}
+
+bool llama_context::rt_has_pool(ggml_backend_dev_t dev) const {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_pool_memory") != nullptr;
+}
+
+size_t llama_context::rt_pool_now(ggml_backend_dev_t dev) const {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (size_t (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_pool_memory") : nullptr;
+    return fn ? fn(dev) : 0;
+}
+
+size_t llama_context::zones_internal_now(ggml_backend_dev_t dev) const {
+    return zones_internal_query(dev) + (rt_has_pool(dev) ? std::max(rt_pool_now(dev), rt_est) : 0);
+}
+
+// the largest op of the graph on the zones' device (the pool reuses its buffers from op to op), a quarter more for the pool's
+// look-ahead and its leftover buffers, and a fixed part for the BLAS handles and the runtime (LLAMA_RT_RESERVE_MIB, 256)
+size_t llama_context::rt_estimate(ggml_cgraph * gf) const {
+    ggml_backend_dev_t dev = zones_dev();
+    if (!gf || !dev || !rt_has_pool(dev) || !sched) {
+        return 0;
+    }
+    static const size_t fixed = (size_t) (getenv("LLAMA_RT_RESERVE_MIB") ? std::max(0, atoi(getenv("LLAMA_RT_RESERVE_MIB"))) : 256) << 20;
+    size_t m = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * t = ggml_graph_node(gf, i);
+        ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        if (!b || ggml_backend_get_device(b) != dev) {
+            continue;
+        }
+        m = std::max(m, llama_rt_node_bytes(t));
+    }
+    return m + m/4 + fixed;
+}
+
+bool llama_context::ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt) {
+    ggml_backend_dev_t dev = zones_dev();
+    if (!dev || !memory || !sched) {
+        return false;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    auto mctx = memory->init_full();
+    if (!mctx) {
+        return false;
+    }
+    sched_need_reserve = true; // the measure resets the scheduler
+    std::vector<size_t> sizes(backend_ptrs.size(), 0);
+    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_tok  = std::max(n_tokens, n_seqs);
+    ggml_cgraph * gf = graph_reserve(n_tok, n_seqs, std::min(n_tok, cparams.n_outputs_max), mctx.get(), true, sizes.data());
+    if (!gf) {
+        return false;
+    }
+    comp = 0;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (ggml_backend_buft_get_device(backend_buft[i]) == dev && !ggml_backend_buft_is_host(backend_buft[i])) {
+            comp += sizes[i];
+        }
+    }
+    rt = rt_estimate(gf);
+    return true;
+}
+
+// a prompt batch (docs/DECISIONS.md 78): the ubatch its compute buffer is reserved for. The whole batch in one ubatch (with
+// the expert cache, each uncached expert is then uploaded once for the prompt) if its compute buffer and runtime temporaries
+// fit the device with the cache shrunk for them (whole layers, they come back in generation), else the largest that fits
+// (halves, multiples of 256), not below the batch's ubatch (n_ubatch). The K/V has grown for the batch by now (the zone step).
+void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
+    // LLAMA_EXPERT_CACHE_PROMPT_ADAPT=0: the ubatch as given (the A/B)
+    const char * adapt = getenv("LLAMA_EXPERT_CACHE_PROMPT_ADAPT");
+    if (!ecache || ecache->released() || parked || model.no_alloc() || cparams.training || !memory ||
+            (int64_t) n_tokens <= llama_expert_cache::max_batch() || (adapt && strcmp(adapt, "0") == 0)) {
+        return;
+    }
+    const uint32_t cap_env = getenv("LLAMA_EXPERT_CACHE_PROMPT_UBATCH") ?
+        (uint32_t) std::max(0, atoi(getenv("LLAMA_EXPERT_CACHE_PROMPT_UBATCH"))) : 0;
+    uint32_t cap = std::min(cparams.n_batch, cparams.n_ctx);
+    if (cap_env > 0) {
+        cap = std::min(cap, std::max(cap_env, cparams.n_ubatch));
+    }
+    const uint32_t base = std::min(cparams.n_ubatch, cap);
+    const uint32_t cur  = ub_split();
+    const uint32_t want = std::max(base, std::min<uint32_t>(cap, GGML_PAD(std::min(n_tokens, cap), 256)));
+    ggml_backend_dev_t dev = zones_dev();
+    if (!dev) {
+        return;
+    }
+    uint32_t chosen = cur;
+    size_t   comp   = 0, rt = 0;
+    std::string why;
+    // what the prompt can have: the free budget, the cache, and what the compute buffer and the temporaries hold now
+    const int64_t cache  = (int64_t) ecache->bytes();
+    const int64_t rt_now = rt_has_pool(dev) ? (int64_t) std::max(rt_pool_now(dev), rt_est) : 0;
+    int64_t avail = 0;
+    if (zones_headroom_set) {
+        avail = zones_headroom - (int64_t) ecache->reserve() + cache + (int64_t) zones_compute_bytes + rt_now;
+    } else {
+        int64_t real = 0;
+        zones_measure(real);
+        avail = real - (int64_t) ecache->reserve() + cache + (int64_t) zones_device_compute_bytes() +
+            (rt_has_pool(dev) ? (int64_t) rt_pool_now(dev) : 0);
+    }
+    if (want > cur || (want < cur/2 && want >= base)) {
+        for (uint32_t n = want; ; ) {
+            size_t c = 0, r = 0;
+            if (!ub_measure(n, c, r)) {
+                break;
+            }
+            const int64_t need = (int64_t) (c + c/10 + r);
+            if (need <= avail || n <= cur) {
+                chosen = n; comp = c; rt = r;
+                break;
+            }
+            if (why.empty()) {
+                why = format("; no room for %u: %.0f MiB needed, %.0f MiB with the expert cache given up", want, need / 1048576.0,
+                    avail / 1048576.0);
+            }
+            const uint32_t next = std::max(GGML_PAD(n/2, 256), cur);
+            if (next >= n) {
+                break;
+            }
+            n = next;
+        }
+    }
+    if (chosen != cur && comp > 0) {
+        ub_cur = chosen;
+        sched_need_reserve = true;
+        gen_big_bytes = comp;
+        const size_t rt_old = rt_est;
+        rt_est = rt;
+        if (zones_headroom_set) {
+            const int64_t d = (int64_t) comp - (int64_t) zones_compute_bytes;
+            zones_headroom -= d;
+            zones_compute_bytes = comp;
+            zones_internal_booked();
+            // the cache gives the room (a prompt: whole layers), then the flex steps
+            for (int i = 0; i < 16 && zones_headroom - (int64_t) ecache->reserve() < 0; ++i) {
+                if (!zones_take((int64_t) ecache->reserve() - zones_headroom)) {
+                    break;
+                }
+            }
+        } else {
+            // without the zones' budget: the cache gives what the larger buffers need beyond the free memory
+            int64_t real = 0;
+            zones_measure(real);
+            const int64_t more = ((int64_t) comp - (int64_t) zones_device_compute_bytes()) +
+                std::max<int64_t>(0, (int64_t) rt - (int64_t) std::max(rt_old, rt_pool_now(dev))) -
+                (real - (int64_t) ecache->reserve());
+            if (more > 0) {
+                ecache_fit(-more, "the prompt's ubatch needs room");
+            }
+        }
+    }
+    const uint32_t ub = ub_split();
+    const uint32_t n_ub = (n_tokens + ub - 1)/ub;
+    if (n_ub > 1 || ub != ub_last_logged || !why.empty()) {
+        ub_last_logged = ub;
+        LLAMA_LOG_INFO("%s: expert cache: the prompt of %u tokens in ubatches of %u tokens (%u ubatches; the compute buffer %.0f MiB, "
+            "the runtime temporaries %.0f MiB%s)\n", __func__, n_tokens, ub, n_ub, (comp > 0 ? comp : zones_device_compute_bytes()) / 1048576.0,
+            rt_est / 1048576.0, why.c_str());
+    }
+}
+
 void llama_context::sched_split_stage(ggml_backend_t backend, ggml_cgraph * graph, int split_id, void * user_data) {
     GGML_UNUSED(split_id);
     auto * lctx = static_cast<llama_context *>(user_data);
@@ -1782,7 +1989,7 @@ size_t llama_context::zones_booked_free(ggml_backend_dev_t dev) const {
             }
         }
     }
-    used += zones_internal_query(dev);
+    used += zones_internal_now(dev);
     return dev_total > used ? dev_total - used : 0;
 }
 
@@ -1796,13 +2003,16 @@ size_t llama_context::zones_internal_query(ggml_backend_dev_t dev) {
 
 // the change of that memory is booked like the compute buffer (a smaller one is memory back: the flex steps are tried again)
 void llama_context::zones_internal_booked() {
-    const size_t bytes = zones_internal_query(zones_dev());
+    ggml_backend_dev_t zdev = zones_dev();
+    const size_t bytes = zones_internal_now(zdev);
     if (zones_headroom_set && bytes != zones_internal_bytes) {
         const int64_t delta = (int64_t) bytes - (int64_t) zones_internal_bytes;
         zones_headroom -= delta;
         if (std::llabs(delta) >= ((int64_t) 16 << 20)) {
-            LLAMA_LOG_INFO("%s: zones: backend buffers outside the ggml buffers %.0f -> %.0f MiB, budget %.0f MiB\n", __func__,
-                zones_internal_bytes / 1048576.0, bytes / 1048576.0, zones_headroom / 1048576.0);
+            LLAMA_LOG_INFO("%s: zones: backend buffers outside the ggml buffers %.0f -> %.0f MiB, budget %.0f MiB%s\n", __func__,
+                zones_internal_bytes / 1048576.0, bytes / 1048576.0, zones_headroom / 1048576.0, rt_has_pool(zdev) ?
+                format(" (the runtime temporaries: the pools hold %.0f MiB, the estimate for the ubatch %.0f MiB)",
+                    rt_pool_now(zdev) / 1048576.0, rt_est / 1048576.0).c_str() : "");
         }
         if (delta < 0) {
             zones_retry_put_back = true;
@@ -1930,7 +2140,10 @@ void llama_context::ecache_static_step() {
         const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB");
         real = env ? (int64_t) atoll(env) * 1024 * 1024 - (int64_t) ecache->bytes() : (int64_t) ecache->max_bytes();
     }
-    ecache_fit(real - (int64_t) ecache->reserve(), "the free device memory");
+    // the runtime temporaries of the reserved ubatch the pools do not hold yet (docs/DECISIONS.md 78)
+    ggml_backend_dev_t dev = zones_dev();
+    const int64_t rt_extra = rt_has_pool(dev) ? std::max<int64_t>(0, (int64_t) rt_est - (int64_t) rt_pool_now(dev)) : 0;
+    ecache_fit(real - (int64_t) ecache->reserve() - rt_extra, "the free device memory");
 }
 
 size_t llama_context::ecache_resize(size_t bytes) {
@@ -2161,8 +2374,9 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     // generation with the expert cache: batches of up to its small batch size only (ecache_compute_mode)
-    const uint32_t n_tokens = gen_small ? std::min({ cparams.n_ctx, cparams.n_ubatch, std::max<uint32_t>(n_seqs, (uint32_t) llama_expert_cache::max_batch()) }) :
-        std::min(cparams.n_ctx, cparams.n_ubatch);
+    // the prompt's ubatch with the expert cache: the one chosen for the prompts (docs/DECISIONS.md 78)
+    const uint32_t n_tokens = gen_small ? std::min({ cparams.n_ctx, ub_split(), std::max<uint32_t>(n_seqs, (uint32_t) llama_expert_cache::max_batch()) }) :
+        std::min(cparams.n_ctx, ub_split());
 
     const size_t max_nodes = this->graph_max_nodes(std::min(cparams.n_ctx, cparams.n_ubatch));
 
@@ -2265,6 +2479,10 @@ void llama_context::sched_reserve() {
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+        // the runtime temporaries of this ubatch, booked with the backend's internal memory (docs/DECISIONS.md 78)
+        if (!model.no_alloc()) {
+            rt_est = rt_estimate(gf);
         }
     }
 
@@ -3661,6 +3879,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ecache_compute_mode(n_tokens_all);
     ecache_stage_step(n_tokens_all);
     zones_step(n_tokens_all);
+    ecache_prompt_ubatch(n_tokens_all); // the K/V grown for the batch by now (docs/DECISIONS.md 78)
     zones_t_batch_us = ggml_time_us(); // the idle time before a shrink counts from here
 
     for (auto & s : flex_test) {
@@ -3713,7 +3932,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, ub_split(), embd_all);
         if (!mctx) {
             return -2;
         }

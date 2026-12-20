@@ -637,6 +637,25 @@ private:
     bool     stage_warned      = false;
     void     ecache_stage_step(uint32_t n_tokens);
 
+    // the device's runtime temporaries (docs/DECISIONS.md 78): what the backend takes from its pools while a graph runs,
+    // outside the compute buffer (the quantized activations of the matmuls, the BLAS conversions, the flash attention
+    // partials), and its BLAS handles; booked with the backend's internal memory as the larger of what the pools hold and
+    // the estimate for the reserved ubatch (a backend with pools only: CUDA/HIP)
+    size_t   rt_est = 0;
+    size_t   rt_estimate(ggml_cgraph * gf) const;
+    size_t   rt_pool_now(ggml_backend_dev_t dev) const;      // what the pools hold now (0 without the query)
+    bool     rt_has_pool(ggml_backend_dev_t dev) const;
+    size_t   zones_internal_now(ggml_backend_dev_t dev) const; // the internal memory with the runtime temporaries
+
+    // the prompt's ubatch with the expert cache (docs/DECISIONS.md 78): the whole prompt in one ubatch when its compute buffer
+    // and temporaries fit with the cache shrunk for them (each uncached expert is then uploaded once per prompt), else the
+    // largest that fits; up to the batch size (LLAMA_EXPERT_CACHE_PROMPT_UBATCH: a lower limit)
+    uint32_t ub_cur = 0;      // the ubatch the compute buffer is reserved for (0: n_ubatch)
+    uint32_t ub_last_logged = 0;
+    uint32_t ub_split() const { return ub_cur > 0 ? ub_cur : cparams.n_ubatch; }
+    bool     ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt);
+    void     ecache_prompt_ubatch(uint32_t n_tokens);
+
     // op timing (measuring mode, LLAMA_OP_PROFILE=gen,prompt; docs/DECISIONS.md 77): the next generated token and the next
     // large prompt batch of a request, each op timed on the device; logged per op type, name, split
     bool     op_prof_gen = false, op_prof_prompt = false; // what is profiled
