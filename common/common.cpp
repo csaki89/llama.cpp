@@ -1362,6 +1362,16 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
     if (params.auto_zones && status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         common_auto_zones(params, mparams_orig, cparams_orig, ovr_user, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr);
+    } else if (params.auto_zones && cparams.n_ctx > 0) {
+        // the fit failed (e.g. another model holds the device now): the dynamic KV still, so the K/V starts small and grows by
+        // the zones' rule; a full-size K/V would be allocated at once, beyond the free device memory (docs/DECISIONS.md 80)
+        const uint32_t n_ctx_init = std::min<uint32_t>(params.zones_ctx_init, cparams.n_ctx);
+        cparams.zone_vram_margin  = params.fit_params_target.empty() ? 0 : params.fit_params_target[0] - std::min(params.fit_params_target[0], params.zones_margin_mmproj);
+        if (n_ctx_init < cparams.n_ctx) {
+            cparams.n_ctx_init = n_ctx_init;
+        }
+        COM_WRN("%s: auto zones: the fit failed: the placement as given, the dynamic KV only (it starts at %u cells of %u)\n", __func__,
+            cparams.n_ctx_init, cparams.n_ctx);
     }
 }
 

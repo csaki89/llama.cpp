@@ -15,6 +15,7 @@
 #include "gguf.h"
 #include "llama.h"
 #include "../src/llama-expert-policy.h"
+#include "../ggml/src/ggml-cuda/pool-arena.h"
 
 #include <cmath>
 #include <cstdint>
@@ -819,7 +820,7 @@ static void test_prompt_ubatch(const std::string & path) {
     const c cases[] = {
         { "64", nullptr, "the prompt of 600 tokens in ubatches of 768 tokens (1 ubatches" },
         { "64", "128",   "the prompt of 600 tokens in ubatches of 128 tokens (5 ubatches" },
-        { "1",  nullptr, "; no room for 768: " },
+        { "3",  nullptr, "; no room for 768: " }, // the K/V's growth to the prompt takes most of it
     };
     for (const auto & k : cases) {
         set_env("LLAMA_ZONES_HEADROOM_MIB", k.headroom);
@@ -832,7 +833,7 @@ static void test_prompt_ubatch(const std::string & path) {
         const std::string line = p0 == std::string::npos ? "" : log_text.substr(p0, log_text.find('\n', p0) - p0);
         printf("ubatch, budget %s MiB, cap %s: max |logit difference| %.3g (tolerance %.3g); %s\n", k.headroom, k.cap ? k.cap : "-", d,
             tol, line.c_str());
-        if (strcmp(k.headroom, "1") == 0) {
+        if (strcmp(k.headroom, "3") == 0) {
             // no room: the prompt as before (the same ubatches and path as the reference: its logits), the generated tokens
             // with every expert cached on the device (that path's own numbers, test_mixed); against the same budget with the
             // adaptive ubatch off: the same numbers
@@ -872,12 +873,122 @@ static void test_prompt_ubatch(const std::string & path) {
         CHECK(!ran, "ubatch, budget -8 MiB: a batch below a zero budget is not run");
         CHECK(log_text.find("the batch is not run") != std::string::npos, "ubatch, budget -8 MiB: the line of the refused batch");
     }
+    // the runtime temporaries in the admission (docs/DECISIONS.md 80): a device pool simulated on this backend (the test aid,
+    // KiB per token of the ubatch for the largest node, no fixed part): the booking is the arena for the planned ubatch, made
+    // before the batch; the line shows it; with the bound above the budget the ubatch gets smaller (the logits as before), and
+    // with nothing that fits the batch is not run
+    {
+        set_env("LLAMA_RT_RESERVE_MIB", "0");
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+        struct r { const char * kib; const char * headroom; bool runs; };
+        const r rcases[] = {
+            { "16",      "64", true  },  // 768 tokens: 12 MiB, it fits
+            { "256",     "64", true  },  // 768 tokens: 192 MiB, a smaller ubatch
+            { "1000000", "64", false },  // not even the smallest ubatch
+        };
+        for (const auto & k : rcases) {
+            set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", k.kib);
+            set_env("LLAMA_ZONES_HEADROOM_MIB", k.headroom);
+            std::vector<float> got;
+            log_text.clear();
+            const bool ran = run_ubatch(path, got);
+            const char * key = "a batch of 600 tokens starts with the budget at ";
+            const size_t q = log_text.find(key);
+            const std::string line = q == std::string::npos ? "" : log_text.substr(q, log_text.find('\n', q) - q);
+            printf("temporaries, %s KiB per token, budget %s MiB: %s; %s\n", k.kib, k.headroom, ran ? "ran" : "not run", line.c_str());
+            if (!k.runs) {
+                CHECK(!ran, "temporaries, %s KiB per token: the batch is not run", k.kib);
+                CHECK(log_text.find("the batch is not run") != std::string::npos, "temporaries, %s KiB per token: the refusal's line", k.kib);
+                continue;
+            }
+            CHECK(ran, "temporaries, %s KiB per token: the run", k.kib);
+            const double d = max_diff(ref, got);
+            CHECK(d <= tol, "temporaries, %s KiB per token: the logits differ by %.3g > %.3g", k.kib, d, tol);
+            const double b = q == std::string::npos ? -1.0 : atof(log_text.c_str() + q + strlen(key));
+            CHECK(q != std::string::npos && b >= 0.0, "temporaries, %s KiB per token: the admission line, the budget %.0f MiB", k.kib, b);
+            // the ubatch of the line, the booking and the arena reserved before the batch: both at least the ubatch's bound
+            const size_t pu = line.find("ubatches of ");
+            const size_t pr = line.find("the runtime temporaries ");
+            const size_t pa = line.find("(an arena of ");
+            CHECK(pu != std::string::npos && pr != std::string::npos && pa != std::string::npos,
+                "temporaries, %s KiB per token: the line has the ubatch, the booking and the arena", k.kib);
+            if (pu != std::string::npos && pr != std::string::npos && pa != std::string::npos) {
+                const double ub    = atof(line.c_str() + pu + strlen("ubatches of "));
+                const double rt    = atof(line.c_str() + pr + strlen("the runtime temporaries "));
+                const double arena = atof(line.c_str() + pa + strlen("(an arena of "));
+                const double bound = ub*atof(k.kib)/1024.0;
+                printf("temporaries, %s KiB per token: ubatch %.0f, bound %.1f MiB, booked %.0f MiB, arena %.0f MiB\n", k.kib, ub, bound, rt, arena);
+                CHECK(rt >= bound && arena >= bound && arena <= rt, "temporaries, %s KiB per token: booked %.0f, arena %.0f, bound %.1f MiB",
+                    k.kib, rt, arena, bound);
+                if (strcmp(k.kib, "256") == 0) {
+                    CHECK(ub < 768, "temporaries, 256 KiB per token: a smaller ubatch than 768 (%.0f)", ub);
+                }
+            }
+        }
+        set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", nullptr);
+        set_env("LLAMA_RT_RESERVE_MIB", nullptr);
+    }
     set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
 }
 
+// the arena of a device pool (docs/DECISIONS.md 80, ggml_pool_arena): the blocks come from the reserved size only; one beyond it
+// is refused (and recorded: the pool logs it), blocks freed in any order are reused, nothing overlaps
+static void test_pool_arena() {
+    ggml_pool_arena a;
+    a.reset(1024*1024);
+    size_t got = 0;
+    const size_t o1 = a.alloc(300*1024, &got);
+    CHECK(o1 == 0 && got == 300*1024, "arena: the first block at 0 (%zu, %zu)", o1, got);
+    const size_t o2 = a.alloc(100, &got);
+    CHECK(o2 == 300*1024 && got == 256, "arena: the second block after it, rounded to 256 (%zu, %zu)", o2, got);
+    const size_t o3 = a.alloc(800*1024, &got);
+    CHECK(o3 == ggml_pool_arena::npos, "arena: a block beyond the reserved size is refused");
+    CHECK(a.over == 300*1024 + 256 + 800*1024, "arena: the refused block recorded (%zu)", a.over);
+    CHECK(a.live == 300*1024 + 256, "arena: nothing allocated for the refused block (%zu live)", a.live);
+    CHECK(a.release(o1), "arena: the first block freed");
+    const size_t o4 = a.alloc(200*1024, &got);
+    CHECK(o4 == 0, "arena: the freed room reused first (%zu)", o4);
+    const size_t o5 = a.alloc(200*1024, &got);
+    CHECK(o5 != ggml_pool_arena::npos && o5 >= 300*1024 + 256, "arena: a block that does not fit the gap goes after (%zu)", o5);
+    CHECK(!a.release(12345), "arena: an unknown block is not freed");
+    CHECK(a.release(o2) && a.release(o4) && a.release(o5) && a.live == 0 && a.blocks.empty(), "arena: all freed");
+    CHECK(a.peak <= a.size, "arena: the peak within the size (%zu)", a.peak);
+    // an op's pattern, many rounds: never more than the size, never overlapping
+    for (int round = 0; round < 100; ++round) {
+        std::vector<std::pair<size_t, size_t>> live;
+        for (int i = 0; i < 6; ++i) {
+            const size_t n = (size_t) ((round*7 + i*13) % 97 + 1)*1024;
+            const size_t o = a.alloc(n, &got);
+            if (o == ggml_pool_arena::npos) {
+                continue;
+            }
+            for (const auto & [lo, ln] : live) {
+                CHECK(o + got <= lo || lo + ln <= o, "arena: blocks overlap (%zu+%zu, %zu+%zu)", o, got, lo, ln);
+            }
+            CHECK(o + got <= a.size, "arena: a block beyond the size (%zu + %zu)", o, got);
+            live.push_back({ o, got });
+        }
+        for (size_t i = 0; i < live.size(); ++i) {
+            const size_t j = (i*5 + round) % live.size();
+            if (live[j].second > 0) {
+                CHECK(a.release(live[j].first), "arena: a live block freed");
+                live[j].second = 0;
+            }
+        }
+        for (const auto & [lo, ln] : live) {
+            if (ln > 0) {
+                a.release(lo);
+            }
+        }
+    }
+    CHECK(a.live == 0, "arena: nothing live after the rounds (%zu)", a.live);
+    printf("arena: OK\n");
+}
+
 int main() {
     test_policy();
+    test_pool_arena();
 
     const auto tmp  = std::filesystem::temp_directory_path();
     const std::string path = (tmp / "test-expert-cache.gguf").string();

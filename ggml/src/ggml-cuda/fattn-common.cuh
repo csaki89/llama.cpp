@@ -1226,6 +1226,14 @@ void launch_fattn(
             }
         }
 
+        // dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the partial results within GGML_CUDA_FATTN_TMP_MAX (a large batch;
+        // a generation's are far below it)
+        {
+            const size_t per    = (size_t) ggml_nelements(KQV)*sizeof(float) + (size_t) ggml_nrows(KQV)*sizeof(float2);
+            const size_t pb_max = std::max<size_t>(1, GGML_CUDA_FATTN_TMP_MAX/std::max<size_t>(per, 1));
+            parallel_blocks = (int) std::min<size_t>((size_t) parallel_blocks, pb_max);
+        }
+
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;
         blocks_num.z = ntiles_z_gqa*K->ne[2]*Q->ne[3];

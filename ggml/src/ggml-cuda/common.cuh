@@ -1214,6 +1214,11 @@ cudaError_t ggml_cuda_memset_async(void * dst, int value, size_t size, cudaStrea
 cudaError_t ggml_cuda_memcpy_2d_async(void * dst, size_t dpitch, const void * src, size_t spitch, size_t width, size_t height,
         cudaMemcpyKind kind, cudaStream_t stream);
 
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the flash attention's partial results of the parallel blocks take at most this
+// much pool memory (launch_fattn takes fewer blocks for a large batch: its tiles fill the device anyway), so the runtime
+// temporaries of a batch have a bound the zones book (ggml_backend_dev_op_pool_bytes)
+#define GGML_CUDA_FATTN_TMP_MAX ((size_t) 64 << 20)
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
@@ -1223,6 +1228,9 @@ struct ggml_cuda_pool {
     virtual size_t held_bytes() const { return 0; }
     // dual-buffer fork: free the cached buffers no allocation uses (the device synchronized first); returns the bytes freed
     virtual size_t trim() { return 0; }
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 80): hold `bytes` for the allocations from now on (the device synchronized,
+    // nothing allocated); false if that is not possible
+    virtual bool reserve(size_t bytes) { GGML_UNUSED(bytes); return false; }
 };
 
 template<typename T>

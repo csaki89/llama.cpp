@@ -638,24 +638,45 @@ private:
     bool     stage_warned      = false;
     void     ecache_stage_step(uint32_t n_tokens);
 
-    // the device's runtime temporaries (docs/DECISIONS.md 78): what the backend takes from its pools while a graph runs,
+    // the device's runtime temporaries (docs/DECISIONS.md 78, 80): what the backend takes from its pool while a graph runs,
     // outside the compute buffer (the quantized activations of the matmuls, the BLAS conversions, the flash attention
-    // partials), and its BLAS handles; booked with the backend's internal memory as the larger of what the pools hold and
-    // the estimate for the reserved ubatch (a backend with pools only: CUDA/HIP)
-    size_t   rt_est = 0;
-    size_t   rt_estimate(ggml_cgraph * gf) const;
+    // partials). The backend bounds every node (ggml_backend_dev_op_pool_bytes); the largest node of the reserved graph is the
+    // arena, reserved at that size before a batch (ggml_backend_pool_reserve), every pool allocation comes from it; with a fixed
+    // part for the BLAS handles and the runtime (LLAMA_RT_RESERVE_MIB) that is the booking (a backend with pools: CUDA/HIP)
+    size_t   rt_est      = 0;   // the booking: the arena and the fixed part
+    size_t   rt_arena    = 0;   // the arena the booking wants (the largest node's bound, with the learned factor)
+    size_t   rt_arena_now = 0;  // the arena reserved now
+    std::string rt_op;          // the largest node (the log)
+    double   rt_factor   = 1.0; // grows when an allocation needed more than its node's bound (ggml_backend_dev_pool_overflow)
+    size_t   rt_bound    = 0;   // the largest node's bound of the reserved (or planned) graph
+    size_t   gen_big_bound = 0; // the large reservation's (the prompt's) bound and op, booked again when a prompt comes
+    std::string gen_big_op;
+    size_t   rt_fixed() const;
+    void     rt_set(size_t bound, const std::string & op); // a new booking (the plan of the next reservation), booked now
+    size_t   rt_estimate(ggml_cgraph * gf, std::string * op = nullptr) const;
     size_t   rt_pool_now(ggml_backend_dev_t dev) const;      // what the pools hold now (0 without the query)
     bool     rt_has_pool(ggml_backend_dev_t dev) const;
     size_t   zones_internal_now(ggml_backend_dev_t dev) const; // the internal memory with the runtime temporaries
     int64_t  rt_pending() const;   // the booked temporaries the pools do not hold yet (the measured free memory still has them)
-    void     rt_limit_set();       // the pools' limit on the device: the booking (docs/DECISIONS.md 79)
+    bool     rt_reserve();         // the arena at the booking now (the device synchronized); false if the device refused it
+    void     rt_overflow_check();  // an allocation beyond its bound since the last check: the factor grows
     void     rt_trim();            // the pools free their cached buffers (a safe point: the device synchronized), booked
 
-    // the admission of a batch (docs/DECISIONS.md 79): it starts only with the budget at zero or above, measured; below zero the
-    // expert cache gives, then a smaller ubatch, then the prompt's staging area, then the flex steps; with nothing left the
-    // batch is not run (decode returns 1)
+    // the compute buffer planned for the next reservation (docs/DECISIONS.md 80): booked before it is allocated, so the admission
+    // sees it; what of it is not allocated yet is not free in a measurement
+    size_t   comp_plan = 0;
+    size_t   comp_grow = 0;        // the growth of the planned buffer over the reserved one (the admission's line)
+    int64_t  comp_pending() const;
+    bool     ub_plan(uint32_t ub); // the ubatch's compute buffer and temporaries measured and booked (no allocation)
+
+    // the admission of a batch (docs/DECISIONS.md 79, 80): before the compute buffer is reserved and the batch runs, every
+    // device allocation of the batch is booked (the compute buffer of its ubatch, the temporaries' arena, the staging area); it
+    // starts only with the budget at zero or above, measured; below zero the expert cache gives, then a smaller ubatch, then the
+    // prompt's staging area, then the flex steps; with nothing left the batch is not run (decode returns 1). Then the compute
+    // buffer is reserved and the arena made, both within the booking
     int      zones_admit_n = 0;
     bool     zones_admit(uint32_t n_tokens);
+    std::string zones_admit_items(uint32_t n_tokens) const; // the booked items of the batch (the admission's line)
 
     // the prompt's ubatch with the expert cache (docs/DECISIONS.md 78): the whole prompt in one ubatch when its compute buffer
     // and temporaries fit with the cache shrunk for them (each uncached expert is then uploaded once per prompt), else the
@@ -663,7 +684,7 @@ private:
     uint32_t ub_cur = 0;      // the ubatch the compute buffer is reserved for (0: n_ubatch)
     uint32_t ub_last_logged = 0;
     uint32_t ub_split() const { return ub_cur > 0 ? ub_cur : cparams.n_ubatch; }
-    bool     ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt);
+    bool     ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt, std::string * op = nullptr);
     void     ecache_prompt_ubatch(uint32_t n_tokens);
 
     // op timing (measuring mode, LLAMA_OP_PROFILE=gen,prompt; docs/DECISIONS.md 77): the next generated token and the next

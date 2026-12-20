@@ -4,6 +4,7 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/pool-arena.h"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -628,13 +629,28 @@ static std::unordered_set<ggml_backend_buffer_t> ggml_cuda_buf_reg[GGML_CUDA_MAX
 // dual-buffer fork (llama.cpp docs/DECISIONS.md 78): the device memory every pool of the process holds on a device (its
 // temporaries and cached buffers), the device's internal memory for the zones' budget (ggml_backend_dev_pool_memory)
 static std::atomic<int64_t> ggml_cuda_pool_dev_bytes[GGML_CUDA_MAX_DEVICES];
-// the zones' booking of the runtime temporaries on a device (ggml_backend_dev_pool_limit, 0: none): above it a pool frees its
-// cached buffers before it allocates, and a growth beyond it is logged
-static std::atomic<int64_t> ggml_cuda_pool_dev_limit[GGML_CUDA_MAX_DEVICES];
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the most an allocation of the booked temporaries needed beyond the arena
+// reserved for them (ggml_backend_pool_reserve) on a device since the last query (ggml_backend_dev_pool_overflow), 0: none
+static std::atomic<int64_t> ggml_cuda_pool_dev_over[GGML_CUDA_MAX_DEVICES];
 
 static void ggml_cuda_pool_dev_add(int device, int64_t bytes) {
     if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
         ggml_cuda_pool_dev_bytes[device] += bytes;
+    }
+}
+
+static void ggml_cuda_pool_dev_overflow(int device, size_t need, size_t booked) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    int64_t cur = ggml_cuda_pool_dev_over[device].load();
+    while ((int64_t) need > cur && !ggml_cuda_pool_dev_over[device].compare_exchange_weak(cur, (int64_t) need)) {
+    }
+    static std::atomic<int> n_logged{0};
+    if (n_logged++ < 8) {
+        GGML_LOG_ERROR(GGML_CUDA_NAME " pool[%d]: the runtime temporaries go %.1f MiB beyond their booking (%.1f MiB needed, %.1f MiB "
+            "booked and reserved): the op's allocation is outside the zones (the bound of the op is too low)\n", device,
+            (need - booked)/1048576.0, need/1048576.0, booked/1048576.0);
     }
 }
 
@@ -654,6 +670,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
     size_t pool_size = 0;
 
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the arena, one device allocation of the size the zones booked for the
+    // runtime temporaries, made before a batch (ggml_backend_pool_reserve, outside any graph capture). While it is there every
+    // allocation of the pool comes from it (ggml_pool_arena: first fit; an op frees its blocks when it ends), no allocation
+    // happens while a graph runs; one that does not fit is logged and recorded (ggml_backend_dev_pool_overflow)
+    void * arena = nullptr;
+    ggml_pool_arena arena_map;
+
     ggml_cuda_pool_leg(ggml_backend_cuda_context & ctx, int device) :
         ctx(ctx),
         device(device) {
@@ -661,7 +684,72 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     ~ggml_cuda_pool_leg() {
         clear_pool();
+        arena_free();
         GGML_ASSERT(pool_size == 0);
+    }
+
+    void arena_free() {
+        if (arena != nullptr) {
+            GGML_ASSERT(arena_map.blocks.empty());
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaFree(arena));
+            pool_size -= arena_map.size;
+            ggml_cuda_pool_dev_add(device, -(int64_t) arena_map.size);
+            arena = nullptr;
+            arena_map.reset(0);
+        }
+    }
+
+    void * arena_alloc(size_t size, size_t * actual_size) {
+        const size_t off = arena_map.alloc(size, actual_size);
+        if (off == ggml_pool_arena::npos) {
+            ggml_cuda_pool_dev_overflow(device, arena_map.over, arena_map.size);
+            return nullptr;
+        }
+        return (char *) arena + off;
+    }
+
+    bool arena_owns(const void * ptr) const {
+        return arena != nullptr && (const char *) ptr >= (const char *) arena && (const char *) ptr < (const char *) arena + arena_map.size;
+    }
+
+    void arena_release(void * ptr) {
+        if (!arena_map.release((size_t) ((char *) ptr - (char *) arena))) {
+            GGML_ABORT("ggml_cuda_pool_leg: freeing a block the arena does not hold");
+        }
+    }
+
+    // the arena at `bytes` (0: none); the cached buffers go first. The device must be idle (the caller synchronized) and no
+    // allocation live. False if the device has no room for it (no arena then; the pool allocates as before)
+    bool reserve(size_t bytes) override {
+        bytes = ggml_pool_arena::pad(bytes, arena_map.align);
+        if (!arena_map.blocks.empty()) {
+            return false;
+        }
+        const size_t cached = pool_size - arena_map.size;
+        if (bytes == arena_map.size && cached == 0) {
+            return true;
+        }
+        clear_pool();
+        if (bytes != arena_map.size) {
+            arena_free();
+            if (bytes > 0) {
+                ggml_cuda_set_device(device);
+                void * ptr = nullptr;
+                const cudaError_t err = ggml_cuda_device_malloc(&ptr, bytes, device);
+                if (err != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    invalidate_cuda_graphs();
+                    return false;
+                }
+                arena = ptr;
+                arena_map.reset(bytes);
+                pool_size += bytes;
+                ggml_cuda_pool_dev_add(device, (int64_t) bytes);
+            }
+        }
+        invalidate_cuda_graphs();
+        return true;
     }
 
     void clear_pool() {
@@ -697,6 +785,11 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         int nnz = 0;
         size_t max_size = 0;
 #endif
+        if (arena != nullptr) {
+            if (void * p = arena_alloc(size, actual_size)) {
+                return p;
+            }
+        }
         size_t best_diff = 1ull << 36;
         int ibest = -1;
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -734,20 +827,6 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        // dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the pools stay within the zones' booking (the context trims them
-        // before a prompt and at the start of the generation, outside any graph capture); a growth beyond it is logged
-        const int64_t limit = ggml_cuda_pool_dev_limit[device].load();
-        {
-            const int64_t held = ggml_cuda_pool_dev_bytes[device].load();
-            if (limit > 0 && held + (int64_t) look_ahead_size > limit) {
-                static std::atomic<int> n_warned{0};
-                if (n_warned++ < 8) {
-                    GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: the runtime temporaries go %.1f MiB beyond their booking (%.1f MiB held, "
-                        "%.1f MiB more asked, %.1f MiB booked)\n", device, (held + (int64_t) look_ahead_size - limit)/1048576.0,
-                        held/1048576.0, look_ahead_size/1048576.0, limit/1048576.0);
-                }
-            }
-        }
         const int64_t t_malloc = ggml_time_us();
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
@@ -781,6 +860,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        if (arena_owns(ptr)) {
+            arena_release(ptr);
+            return;
+        }
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer& b = buffer_pool[i];
             if (b.ptr == nullptr) {
@@ -856,6 +939,9 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         size_t avail = pool_size - pool_used;
 
         if (size > avail) {
+            if (booked > 0) {
+                ggml_cuda_pool_dev_overflow(device, pool_used + size, booked); // dual-buffer fork: beyond the zones' booking
+            }
             const int64_t t_grow = ggml_time_us();
             // round up to the next multiple of the granularity
             size_t reserve_size = size - avail;
@@ -969,6 +1055,23 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
     size_t held_bytes() const override {
         return pool_size;
+    }
+
+    // dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the pool mapped to at least the zones' booking before a batch (it does
+    // not shrink); a growth beyond the booking while a graph runs is logged
+    size_t booked = 0;
+    bool reserve(size_t bytes) override {
+        if (pool_used != 0) {
+            return false;
+        }
+        booked = 0;
+        if (bytes > pool_size) {
+            size_t actual = 0;
+            void * ptr = alloc(bytes, &actual);
+            free(ptr, actual);
+        }
+        booked = bytes;
+        return true;
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -8194,12 +8297,257 @@ static int ggml_backend_cuda_op_timing_get(ggml_backend_t backend,
     return (int) t.recs.size();
 }
 
-// dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the zones' booking of the runtime temporaries on the device (0: none)
-static void ggml_backend_cuda_dev_pool_limit(ggml_backend_dev_t dev, size_t bytes) {
-    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
-    if (dctx->device >= 0 && dctx->device < GGML_CUDA_MAX_DEVICES) {
-        ggml_cuda_pool_dev_limit[dctx->device] = (int64_t) bytes;
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): an upper bound of the pool memory a node takes while it runs on a device:
+// the allocations it holds at the same time (each rounded up to the arena's alignment), along the dispatch of ggml_cuda_mul_mat
+// and ggml_cuda_mul_mat_id (the same choices, from the node's shapes and the device), the flash attention's partial results (at
+// most GGML_CUDA_FATTN_TMP_MAX, launch_fattn) and the sort, scan and reduction buffers. The zones book the largest node of a
+// graph, and the pool's arena is reserved at that size before the graph runs (ggml_backend_pool_reserve)
+static size_t ggml_cuda_pb_pad(size_t n) {
+    return GGML_PAD(n, 256);
+}
+
+// quantized activations (MMQ's and MMVQ's q8_1 blocks, 36 or 144 bytes per 32 or 128 values; 5/4 bytes per value bound them),
+// padded rows and a tile of padding
+static size_t ggml_cuda_pb_q8(int64_t rows, int64_t k) {
+    return ggml_cuda_pb_pad((size_t) rows*(size_t) GGML_PAD(k, 512)*5/4 + 65536) + ggml_cuda_pb_pad((size_t) rows*sizeof(float));
+}
+
+// MMQ's stream-k fixup: one tile of floats per block (tiles up to 128 x 128, blocks up to the SM count)
+static size_t ggml_cuda_pb_fixup(int device) {
+    return ggml_cuda_pb_pad((size_t) ggml_cuda_info().devices[device].nsm*128*128*sizeof(float));
+}
+
+// cuBLAS (ggml_cuda_mul_mat_cublas): src0 and src1 converted to the compute type, the result in it, the batch pointers
+static size_t ggml_cuda_pb_cublas(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    ggml_type ct = src0->type;
+    if (ggml_is_quantized(ct)) {
+        ct = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    } else if (ct == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+        ct = GGML_TYPE_F32;
+    } else if (ct == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
+        ct = GGML_TYPE_F32;
     }
+    const ggml_prec prec = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    if (prec == GGML_PREC_F32 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) {
+        ct = GGML_TYPE_F32;
+    }
+    const size_t cs = ct == GGML_TYPE_F32 ? 4 : 2;
+    size_t r = 0;
+    if (src0->type != ct) {
+        size_t s0 = (size_t) ggml_nelements(src0)*cs;
+        if (ct == GGML_TYPE_F32 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) {
+            s0 = std::min(s0, ((size_t) 512 << 20) + (size_t) src0->ne[0]*sizeof(float)); // converted in chunks of 512 MiB
+        }
+        r += ggml_cuda_pb_pad(s0);
+    }
+    if (src1->type != ct) {
+        r += ggml_cuda_pb_pad((size_t) ggml_nelements(src1)*cs);
+    }
+    if (ct != GGML_TYPE_F32) {
+        r += ggml_cuda_pb_pad((size_t) ggml_nelements(dst)*cs);
+    }
+    r += 2*ggml_cuda_pb_pad((size_t) 3*dst->ne[2]*dst->ne[3]*sizeof(void *));
+    return r;
+}
+
+static size_t ggml_cuda_pb_mul_mat(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int64_t ne11  = src1->ne[1];
+    const int64_t rows  = src1->ne[1]*src1->ne[2]*src1->ne[3];
+    const size_t cublas = ggml_cuda_pb_cublas(device, src0, src1, dst);
+    // a src0 that is a view in a compute buffer may take cuBLAS (the padding it cannot clear, ggml_cuda_mul_mat)
+    const bool weight = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    const size_t view = (!weight && src0->view_src) ? cublas : 0;
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return cublas;
+    }
+    if (ggml_cuda_should_use_mmvf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11)) {
+        return view;
+    }
+    if (src0->ne[1] == 1 && ne11 > MMVF_MAX_BATCH_SIZE && dst->ne[2] == 1 && dst->ne[3] == 1 && src0->type == GGML_TYPE_F32) {
+        return view; // a transposed vector (MMVF) or the paths below
+    }
+    if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+        return view;
+    }
+    if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return std::max(view, ggml_cuda_pb_q8(rows, src1->ne[0]));
+    }
+    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+        return std::max(view, ggml_cuda_pb_q8(rows, src1->ne[0]) + ggml_cuda_pb_fixup(device));
+    }
+    return cublas;
+}
+
+static size_t ggml_cuda_pb_mul_mat_id(int device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int64_t ne02  = src0->ne[2];
+    const int64_t ne12  = src1->ne[2];
+    const int64_t n_used = ids->ne[0];
+    const int64_t rows  = ne12*n_used;
+    const int64_t k     = src1->ne[0];
+    // MMQ: the id maps, the tile specs, the quantized activations, the fixup
+    const size_t mmq = 2*ggml_cuda_pb_pad((size_t) (rows + 256)*sizeof(int32_t)) + ggml_cuda_pb_pad((size_t) (rows + ne02 + 1)*32) +
+        ggml_cuda_pb_q8(rows, k) + ggml_cuda_pb_fixup(device);
+    const bool skips = ggml_mul_mat_id_get_skips(dst);
+    const bool f32 = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    if (f32 && skips && ggml_cuda_should_use_mmq(src0->type, cc, ne12, ne02)) {
+        return mmq;
+    }
+    if (f32 && !skips) {
+        if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+            if (ggml_is_quantized(src0->type)) {
+                if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                    return ggml_cuda_pb_q8(src1->ne[1]*src1->ne[2]*src1->ne[3], k);
+                }
+            } else if (GGML_CUDA_CC_IS_AMD(cc)) {
+                return 0;
+            }
+        }
+        if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, ne02)) {
+            return mmq;
+        }
+        if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id =*/ true)) {
+            return 2*ggml_cuda_pb_pad((size_t) (rows + 256)*sizeof(int32_t)) + ggml_cuda_pb_pad((size_t) (rows + ne02 + 1)*32);
+        }
+    }
+    // the general path: the rows sorted by expert and their results, then a matrix multiplication per expert (up to every token)
+    const ggml_type ts = (src0->type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) || ggml_is_quantized(src0->type) ?
+        GGML_TYPE_F32 : src0->type;
+    size_t r = ggml_cuda_pb_pad((size_t) 2*rows*sizeof(int32_t)) + ggml_cuda_pb_pad((size_t) rows*k*ggml_type_size(ts)) +
+        ggml_cuda_pb_pad((size_t) (dst->ne[2]*n_used + 1)*dst->ne[0]*sizeof(float));
+    ggml_tensor w = *src0;
+    w.ne[2] = 1; w.ne[3] = 1;
+    w.nb[3] = w.nb[2];
+    w.view_src = nullptr;
+    ggml_tensor x = *src1;
+    x.type = ts;
+    x.ne[1] = ne12; x.ne[2] = 1; x.ne[3] = 1;
+    x.nb[0] = ggml_type_size(ts); x.nb[1] = x.nb[0]*k; x.nb[2] = x.nb[1]*ne12; x.nb[3] = x.nb[2];
+    ggml_tensor y = *dst;
+    y.ne[1] = ne12; y.ne[2] = 1; y.ne[3] = 1;
+    y.nb[1] = y.nb[0]*y.ne[0]; y.nb[2] = y.nb[1]*ne12; y.nb[3] = y.nb[2];
+    r += std::max(ggml_cuda_pb_mul_mat(device, &w, &x, &y), ggml_cuda_pb_cublas(device, &w, &x, &y));
+    return r;
+}
+
+static size_t ggml_cuda_pb_flash_attn(int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+    const int64_t q1   = Q->ne[1];
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    const int64_t ne3  = std::max<int64_t>(Q->ne[3], mask ? mask->ne[3] : 1);
+    const int64_t dv   = V->ne[0];
+    // the mask scan (a KV bound per query tile) or the sparse index lists
+    size_t kvmax = ggml_cuda_pb_pad((size_t) (q1 + 1)*ne3*sizeof(int));
+    const int32_t sparse_q = ggml_get_op_params_i32(dst, 4);
+    if (sparse_q > 0) {
+        kvmax = std::max(kvmax, ggml_cuda_pb_pad(((size_t) sparse_q*(q1 + 128) + q1 + 1)*ne3*sizeof(int)));
+    }
+    // stream-k: the fixup's partial rows (blocks up to 16 per SM, columns up to the queries x the grouped heads, 128 at most)
+    auto pow2 = [](int64_t v) { int64_t p = 1; while (p < v) { p *= 2; } return p; };
+    const int64_t gqa   = K->ne[2] > 0 ? std::max<int64_t>(1, Q->ne[2]/K->ne[2]) : 1;
+    const int64_t ncols = std::min<int64_t>(128, pow2(q1)*std::min<int64_t>(16, pow2(gqa)));
+    const int64_t nblk  = std::min<int64_t>((int64_t) 16*nsm, ((n_kv + 15)/16)*q1*Q->ne[2]*ne3);
+    const size_t streamk = ggml_cuda_pb_pad((size_t) nblk*ncols*(2 + dv/2)*sizeof(float2));
+    // the parallel blocks' partial results and their row metadata (capped at GGML_CUDA_FATTN_TMP_MAX by launch_fattn)
+    const size_t per = (size_t) ggml_nelements(dst)*sizeof(float) + (size_t) ggml_nrows(dst)*sizeof(float2);
+    const int64_t pb = std::min<int64_t>((n_kv + 15)/16, (int64_t) std::max<size_t>(1, GGML_CUDA_FATTN_TMP_MAX/std::max<size_t>(per, 1)));
+    const size_t partial = pb > 1 ? ggml_cuda_pb_pad((size_t) pb*ggml_nelements(dst)*sizeof(float)) +
+        ggml_cuda_pb_pad((size_t) pb*ggml_nrows(dst)*sizeof(float2)) : 0;
+    return kvmax + std::max(streamk, partial);
+}
+
+static size_t ggml_cuda_op_pool_bound(int device, const ggml_tensor * t) {
+    auto nel = [](const ggml_tensor * x) { return x ? (size_t) ggml_nelements(x) : 0; };
+    auto ins = [](const ggml_tensor * x) {
+        size_t s = ggml_nbytes(x);
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (x->src[i]) {
+                s += ggml_nbytes(x->src[i]);
+            }
+        }
+        return s;
+    };
+    switch (t->op) {
+        case GGML_OP_MUL_MAT:
+            return t->src[0] && t->src[1] ? ggml_cuda_pb_mul_mat(device, t->src[0], t->src[1], t) : 0;
+        case GGML_OP_MUL_MAT_ID:
+            return t->src[0] && t->src[1] && t->src[2] ? ggml_cuda_pb_mul_mat_id(device, t) : 0;
+        case GGML_OP_FLASH_ATTN_EXT:
+            return ggml_cuda_pb_flash_attn(device, t);
+        case GGML_OP_SOFT_MAX:
+            return 2*ggml_cuda_pb_pad((size_t) ggml_cuda_info().devices[device].nsm*sizeof(float));
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+            // the keys and indices (in, out), the segment offsets and the sort's own buffer
+            return ggml_cuda_pb_pad(6*nel(t->src[0])*sizeof(float) + ((size_t) ggml_nrows(t->src[0]) + 1)*sizeof(int)) + ((size_t) 1 << 20);
+        case GGML_OP_CUMSUM:
+        case GGML_OP_SUM:
+        case GGML_OP_MEAN:
+            return ggml_cuda_pb_pad(2*nel(t->src[0])*sizeof(float)) + ((size_t) 1 << 20);
+        case GGML_OP_SSM_SCAN:
+        case GGML_OP_SOLVE_TRI:
+        case GGML_OP_CONV_2D:
+        case GGML_OP_CONV_3D:
+        case GGML_OP_OUT_PROD:
+        case GGML_OP_CROSS_ENTROPY_LOSS:
+        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+            return ggml_cuda_pb_pad(4*ins(t)) + ((size_t) 1 << 20);
+        default:
+            return 0;
+    }
+}
+
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the bound above for a node on the device (the zones' estimate)
+static size_t ggml_backend_cuda_dev_op_pool_bytes(ggml_backend_dev_t dev, const ggml_tensor * node) {
+    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    if (!node || dctx->device < 0 || dctx->device >= ggml_cuda_info().device_count) {
+        return 0;
+    }
+    ggml_cuda_set_device(dctx->device);
+    return ggml_cuda_op_pool_bound(dctx->device, node);
+}
+
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the pool of the backend's main stream holds `bytes` for its allocations
+// from now on (its arena; 0: none), made after the backend's streams are done; false if the device has no room for it
+static bool ggml_backend_cuda_pool_reserve(ggml_backend_t backend, size_t bytes) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+        if (ctx->streams[ctx->device][s] != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx->streams[ctx->device][s]));
+        }
+    }
+    const int saved = ctx->curr_stream_no;
+    ctx->curr_stream_no = 0;
+    const bool ok = ctx->pool(ctx->device).reserve(bytes);
+    ctx->curr_stream_no = saved;
+    return ok;
+}
+
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 80): the most an allocation needed beyond the reserved arena on the device since
+// the last call (0: none; each one was logged), and starts again
+static size_t ggml_backend_cuda_dev_pool_overflow(ggml_backend_dev_t dev) {
+    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    if (dctx->device < 0 || dctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    const int64_t v = ggml_cuda_pool_dev_over[dctx->device].exchange(0);
+    return v > 0 ? (size_t) v : 0;
 }
 
 // dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the pools of a backend free their cached buffers (after its streams are
@@ -8303,8 +8651,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_dev_pool_memory") == 0) {
         return (void *)ggml_backend_cuda_dev_pool_memory;
     }
-    if (strcmp(name, "ggml_backend_dev_pool_limit") == 0) {
-        return (void *)ggml_backend_cuda_dev_pool_limit;
+    if (strcmp(name, "ggml_backend_dev_op_pool_bytes") == 0) {
+        return (void *)ggml_backend_cuda_dev_op_pool_bytes;
+    }
+    if (strcmp(name, "ggml_backend_pool_reserve") == 0) {
+        return (void *)ggml_backend_cuda_pool_reserve;
+    }
+    if (strcmp(name, "ggml_backend_dev_pool_overflow") == 0) {
+        return (void *)ggml_backend_cuda_dev_pool_overflow;
     }
     if (strcmp(name, "ggml_backend_pool_trim") == 0) {
         return (void *)ggml_backend_cuda_pool_trim;
