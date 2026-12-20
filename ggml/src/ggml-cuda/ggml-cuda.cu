@@ -8318,20 +8318,7 @@ static size_t ggml_cuda_pb_fixup(int device) {
 }
 
 // cuBLAS (ggml_cuda_mul_mat_cublas): src0 and src1 converted to the compute type, the result in it, the batch pointers
-static size_t ggml_cuda_pb_cublas(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[device].cc;
-    ggml_type ct = src0->type;
-    if (ggml_is_quantized(ct)) {
-        ct = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    } else if (ct == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
-        ct = GGML_TYPE_F32;
-    } else if (ct == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        ct = GGML_TYPE_F32;
-    }
-    const ggml_prec prec = (ggml_prec) ggml_get_op_params_i32(dst, 0);
-    if (prec == GGML_PREC_F32 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) {
-        ct = GGML_TYPE_F32;
-    }
+static size_t ggml_cuda_pb_cublas_ct(ggml_type ct, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const size_t cs = ct == GGML_TYPE_F32 ? 4 : 2;
     size_t r = 0;
     if (src0->type != ct) {
@@ -8348,6 +8335,31 @@ static size_t ggml_cuda_pb_cublas(int device, const ggml_tensor * src0, const gg
         r += ggml_cuda_pb_pad((size_t) ggml_nelements(dst)*cs);
     }
     r += 2*ggml_cuda_pb_pad((size_t) 3*dst->ne[2]*dst->ne[3]*sizeof(void *));
+    return r;
+}
+
+static size_t ggml_cuda_pb_cublas(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_prec prec = (ggml_prec) ggml_get_op_params_i32(dst, 0);
+    // the compute type as ggml_cuda_mul_mat_cublas chooses it; where the choice depends on more (BF16 without fast BF16, a
+    // BF16 precision, the environment), the larger of the candidates
+    std::vector<ggml_type> cts;
+    ggml_type ct = src0->type;
+    if (ggml_is_quantized(ct)) {
+        ct = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    } else if (ct == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
+        ct = GGML_TYPE_F32;
+    } else if (ct == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
+        cts.push_back(GGML_TYPE_F32);
+    }
+    cts.push_back(ct);
+    if (prec == GGML_PREC_BF16 || prec == GGML_PREC_F32 || getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE")) {
+        cts = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    }
+    size_t r = 0;
+    for (ggml_type t : cts) {
+        r = std::max(r, ggml_cuda_pb_cublas_ct(t, src0, src1, dst));
+    }
     return r;
 }
 
