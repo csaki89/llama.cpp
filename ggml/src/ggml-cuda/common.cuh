@@ -1221,6 +1221,8 @@ struct ggml_cuda_pool {
     virtual void free(void * ptr, size_t size) = 0;
     // dual-buffer fork: the device memory the pool holds (ggml_backend_get_state)
     virtual size_t held_bytes() const { return 0; }
+    // dual-buffer fork: free the cached buffers no allocation uses (the device synchronized first); returns the bytes freed
+    virtual size_t trim() { return 0; }
 };
 
 template<typename T>

@@ -4602,6 +4602,8 @@ private:
                     }
 
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    static const bool ec_split = getenv("LLAMA_EXPERT_CACHE_PROMPT_SPLIT") && atoi(getenv("LLAMA_EXPERT_CACHE_PROMPT_SPLIT")) != 0;
+                    const bool ec_whole = !ec_split && llama_expert_cache_active(ctx_tgt);
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4713,7 +4715,10 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // dual-buffer fork (docs/DECISIONS.md 79): with the expert cache a prompt goes in one batch (each batch
+                        // uploads the uncached experts again): only the checkpoint 4 tokens before its end (that tail runs
+                        // without uploads); LLAMA_EXPERT_CACHE_PROMPT_SPLIT=1 gives the upstream breaks
+                        if (do_checkpoint && !ec_whole && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4728,7 +4733,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {ec_whole ? 4 : 4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {

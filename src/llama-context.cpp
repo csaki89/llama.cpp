@@ -1221,7 +1221,8 @@ bool llama_context::zones_measure(int64_t & real) {
         return false;
     }
     const size_t free_real = sys ? (drv ? std::min(dev_free, sys_free) : sys_free) : dev_free;
-    real = (int64_t) free_real - (int64_t) zones_vram_margin;
+    // the runtime temporaries booked for the reserved ubatch that the pools do not hold yet are not free (docs/DECISIONS.md 79)
+    real = (int64_t) free_real - (int64_t) zones_vram_margin - rt_pending();
     return true;
 }
 
@@ -1453,6 +1454,8 @@ void llama_context::ecache_compute_mode(uint32_t n_tokens) {
         // the second small batch in a row (generation): the reserve books the smaller buffer, the cache takes the room
         gen_small = true;
         sched_need_reserve = true;
+        // the prompt's temporaries the pools still cache go back (to the cache, through the booking)
+        rt_trim();
         LLAMA_LOG_INFO("%s: expert cache: generation: the compute buffer for batches of up to %lld tokens only, its room to the cache%s",
             __func__, (long long) llama_expert_cache::max_batch(), "\n");
     } else if (gen_small && !small) {
@@ -1602,6 +1605,135 @@ size_t llama_context::rt_estimate(ggml_cgraph * gf) const {
     return m + m/4 + fixed;
 }
 
+int64_t llama_context::rt_pending() const {
+    ggml_backend_dev_t dev = zones_dev();
+    if (!rt_has_pool(dev)) {
+        return 0;
+    }
+    return std::max<int64_t>(0, (int64_t) rt_est - (int64_t) rt_pool_now(dev));
+}
+
+void llama_context::rt_limit_set() {
+    ggml_backend_dev_t dev = zones_dev();
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (void (*)(ggml_backend_dev_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_pool_limit") : nullptr;
+    if (fn) {
+        fn(dev, rt_est);
+    }
+}
+
+void llama_context::rt_trim() {
+    ggml_backend_dev_t dev = zones_dev();
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (size_t (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pool_trim") : nullptr;
+    if (!fn) {
+        return;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    size_t freed = 0;
+    for (const auto & b : backends) {
+        if (ggml_backend_get_device(b.get()) == dev) {
+            freed += fn(b.get());
+        }
+    }
+    if (freed > 0) {
+        LLAMA_LOG_DEBUG("%s: zones: the pools freed %.0f MiB of cached temporaries\n", __func__, freed / 1048576.0);
+    }
+    zones_internal_booked();
+}
+
+bool llama_context::zones_admit(uint32_t n_tokens) {
+    ggml_backend_dev_t dev = zones_dev();
+    const bool rule = zones_headroom_set || (ecache && !ecache->released());
+    if (!rule || !dev || parked || model.no_alloc() || cparams.training) {
+        return true;
+    }
+    const bool large = (int64_t) n_tokens > llama_expert_cache::max_batch();
+    // a prompt measures the device every time, the generation every 64 batches (the booking in between)
+    const bool measure = large || (++zones_admit_n % 64) == 0;
+    if (large) {
+        rt_trim(); // what the pools cache beyond the reserved ubatch's temporaries goes first
+    }
+    std::string steps;
+    for (int round = 0; round < 64; ++round) {
+        int64_t room = 0;
+        if (zones_headroom_set) {
+            if (measure) {
+                if (sched) {
+                    ggml_backend_sched_synchronize(sched.get());
+                }
+                zones_clamp(false);
+            }
+            room = zones_headroom;
+        } else if (!zones_measure(room)) {
+            return true; // nothing measures the device and there is no budget: nothing to check
+        }
+        if (room >= 0) {
+            // every large batch (a prompt): the budget it starts with and the ubatch the zones allow (docs/DECISIONS.md 79)
+            if (large || !steps.empty()) {
+                LLAMA_LOG_INFO("%s: zones: a batch of %u tokens starts with the budget at %.0f MiB: ubatches of %u tokens (%u), the expert "
+                    "cache %.0f MiB, the staging area %.0f MiB, the runtime temporaries %.0f MiB booked (the pools hold %.0f MiB)%s%s\n",
+                    __func__, n_tokens, room / 1048576.0, std::min(ub_split(), n_tokens), (n_tokens + ub_split() - 1)/ub_split(),
+                    ecache ? ecache->bytes() / 1048576.0 : 0.0, ecache ? ecache->stage_bytes() / 1048576.0 : 0.0,
+                    rt_est / 1048576.0, rt_pool_now(dev) / 1048576.0, steps.empty() ? "" : "; after ", steps.c_str());
+            }
+            return true;
+        }
+        const int64_t deficit = -room;
+        // 1. the expert cache (a prompt: whole layers)
+        if (ecache && !ecache->released() && ecache->bytes() > 0) {
+            const size_t before = ecache->bytes();
+            const size_t after  = ecache_fit(-deficit, "a batch needs room (the budget is below zero)");
+            if (after < before) {
+                if (zones_headroom_set) {
+                    zones_headroom += (int64_t) (before - after);
+                }
+                steps += format("%sthe expert cache %.0f -> %.0f MiB", steps.empty() ? "" : ", ", before / 1048576.0, after / 1048576.0);
+                continue;
+            }
+        }
+        // 2. a smaller ubatch (the prompt's: its compute buffer and temporaries)
+        if (large && ub_split() > std::min(cparams.n_ubatch, n_tokens)) {
+            const uint32_t from = ub_split();
+            ub_cur = std::max(std::min(cparams.n_ubatch, n_tokens), GGML_PAD(from/2, 256u));
+            if (ub_cur >= from) {
+                ub_cur = std::min(cparams.n_ubatch, n_tokens);
+            }
+            sched_need_reserve = true;
+            sched_reserve(); // books the compute buffer and the temporaries of the smaller ubatch
+            steps += format("%sthe ubatch %u -> %u tokens", steps.empty() ? "" : ", ", from, ub_split());
+            LLAMA_LOG_INFO("%s: expert cache: the prompt of %u tokens in ubatches of %u tokens (%u ubatches; the zones' budget allows no "
+                "more)\n", __func__, n_tokens, ub_split(), (n_tokens + ub_split() - 1)/ub_split());
+            continue;
+        }
+        // 3. the prompt's staging area (the op offload instead)
+        if (ecache && ecache->stage_bytes() > 0) {
+            const size_t b = ecache->stage_bytes();
+            ecache->stage_free();
+            if (zones_headroom_set) {
+                zones_headroom += (int64_t) b;
+            }
+            gf_res_prev_active = nullptr;
+            sched_need_reserve = true;
+            sched_reserve();
+            steps += format("%sthe staging area freed (%.0f MiB)", steps.empty() ? "" : ", ", b / 1048576.0);
+            continue;
+        }
+        // 4. the flex steps
+        if (zones_headroom_set && zones_take(deficit)) {
+            steps += format("%sa flex step off", steps.empty() ? "" : ", ");
+            continue;
+        }
+        LLAMA_LOG_ERROR("%s: zones: no room for a batch of %u tokens: the budget is %.0f MiB below zero with nothing left to give (%s): "
+            "the batch is not run\n", __func__, n_tokens, deficit / 1048576.0, steps.empty() ? "the expert cache empty, the smallest "
+            "ubatch, no staging area, no flex step" : steps.c_str());
+        return false;
+    }
+    return false;
+}
+
 bool llama_context::ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt) {
     ggml_backend_dev_t dev = zones_dev();
     if (!dev || !memory || !sched) {
@@ -1664,10 +1796,9 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
     if (zones_headroom_set) {
         avail = zones_headroom - (int64_t) ecache->reserve() + cache + (int64_t) zones_compute_bytes + rt_now;
     } else {
-        int64_t real = 0;
+        int64_t real = 0; // without the temporaries the pools do not hold yet
         zones_measure(real);
-        avail = real - (int64_t) ecache->reserve() + cache + (int64_t) zones_device_compute_bytes() +
-            (rt_has_pool(dev) ? (int64_t) rt_pool_now(dev) : 0);
+        avail = real - (int64_t) ecache->reserve() + cache + (int64_t) zones_device_compute_bytes() + rt_now;
     }
     if (want > cur || (want < cur/2 && want >= base)) {
         for (uint32_t n = want; ; ) {
@@ -1697,6 +1828,7 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
         gen_big_bytes = comp;
         const size_t rt_old = rt_est;
         rt_est = rt;
+        rt_limit_set();
         if (zones_headroom_set) {
             const int64_t d = (int64_t) comp - (int64_t) zones_compute_bytes;
             zones_headroom -= d;
@@ -1920,7 +2052,7 @@ size_t llama_context::zones_clamp(bool up, bool rest) {
             booked / 1048576.0, dev_free / 1048576.0, sys_free / 1048576.0);
     }
     const size_t free_real = sys ? (drv ? std::min(dev_free, sys_free) : sys_free) : dev_free;
-    const int64_t real = (int64_t) free_real - (int64_t) zones_vram_margin;
+    const int64_t real = (int64_t) free_real - (int64_t) zones_vram_margin - rt_pending();
     if ((real < zones_headroom || (up && real > zones_headroom)) && !getenv("LLAMA_ZONES_HEADROOM_MIB")) {
         // at rest only a change of 64 MiB or more is logged
         if (!rest || std::llabs(real - zones_headroom) >= ((int64_t) 64 << 20)) {
@@ -2140,10 +2272,8 @@ void llama_context::ecache_static_step() {
         const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB");
         real = env ? (int64_t) atoll(env) * 1024 * 1024 - (int64_t) ecache->bytes() : (int64_t) ecache->max_bytes();
     }
-    // the runtime temporaries of the reserved ubatch the pools do not hold yet (docs/DECISIONS.md 78)
-    ggml_backend_dev_t dev = zones_dev();
-    const int64_t rt_extra = rt_has_pool(dev) ? std::max<int64_t>(0, (int64_t) rt_est - (int64_t) rt_pool_now(dev)) : 0;
-    ecache_fit(real - (int64_t) ecache->reserve() - rt_extra, "the free device memory");
+    // the measure leaves out the runtime temporaries of the reserved ubatch the pools do not hold yet (docs/DECISIONS.md 79)
+    ecache_fit(real - (int64_t) ecache->reserve(), "the free device memory");
 }
 
 size_t llama_context::ecache_resize(size_t bytes) {
@@ -2483,6 +2613,7 @@ void llama_context::sched_reserve() {
         // the runtime temporaries of this ubatch, booked with the backend's internal memory (docs/DECISIONS.md 78)
         if (!model.no_alloc()) {
             rt_est = rt_estimate(gf);
+            rt_limit_set();
         }
     }
 
@@ -3896,6 +4027,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     flex_test_tokens += n_tokens_all;
 
     sched_reserve();
+
+    // the zones' rule (docs/DECISIONS.md 79): no batch starts below a zero budget
+    if (!zones_admit(n_tokens_all)) {
+        return 1;
+    }
 
     // the compute buffer got smaller (the KV shrank): measure again and put flex steps back
     if (zones_retry_put_back) {
@@ -7036,6 +7172,14 @@ void llama_context::moe_trace_window_close() {
 
 void llama_expert_cache_report(llama_context * ctx, int32_t slot, int32_t task) {
     ctx->ecache_report(slot, task);
+}
+
+bool llama_context::ecache_active() const {
+    return ecache != nullptr && ecache->usable();
+}
+
+bool llama_expert_cache_active(const llama_context * ctx) {
+    return ctx != nullptr && ctx->ecache_active();
 }
 
 size_t llama_expert_cache_resize(llama_context * ctx, size_t bytes) {

@@ -872,6 +872,9 @@ extern "C" {
     // Resize the expert cache now to at most `bytes` of device memory (the banks are reallocated; the zone rule sizes it again
     // at its next step); returns the bytes now, 0 without the cache
     LLAMA_API size_t llama_expert_cache_resize(struct llama_context * ctx, size_t bytes);
+    // the context has the expert cache (a MoE model with experts in host memory): a prompt is best given in one batch, each
+    // batch of it uploads the uncached experts again (docs/DECISIONS.md 79)
+    LLAMA_API bool   llama_expert_cache_active(const struct llama_context * ctx);
     // the context's model has park copies (llama_model_params.park), so llama_park can free its device
     LLAMA_API bool llama_park_available(const struct llama_context * ctx);
     // Move (needs the park copies): the model's GPU part goes to another GPU device of this process, given by name ("Vulkan1")

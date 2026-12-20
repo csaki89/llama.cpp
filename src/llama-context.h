@@ -451,6 +451,7 @@ public:
     // starts again; the placement line, written if it changed since the last one
     void moe_trace_report(int slot, int task);
     void ecache_report(int slot, int task);
+    bool ecache_active() const;
     size_t ecache_resize(size_t bytes);
     void moe_trace_placement(const char * reason);
     size_t park_drop_demoted();
@@ -646,6 +647,15 @@ private:
     size_t   rt_pool_now(ggml_backend_dev_t dev) const;      // what the pools hold now (0 without the query)
     bool     rt_has_pool(ggml_backend_dev_t dev) const;
     size_t   zones_internal_now(ggml_backend_dev_t dev) const; // the internal memory with the runtime temporaries
+    int64_t  rt_pending() const;   // the booked temporaries the pools do not hold yet (the measured free memory still has them)
+    void     rt_limit_set();       // the pools' limit on the device: the booking (docs/DECISIONS.md 79)
+    void     rt_trim();            // the pools free their cached buffers (a safe point: the device synchronized), booked
+
+    // the admission of a batch (docs/DECISIONS.md 79): it starts only with the budget at zero or above, measured; below zero the
+    // expert cache gives, then a smaller ubatch, then the prompt's staging area, then the flex steps; with nothing left the
+    // batch is not run (decode returns 1)
+    int      zones_admit_n = 0;
+    bool     zones_admit(uint32_t n_tokens);
 
     // the prompt's ubatch with the expert cache (docs/DECISIONS.md 78): the whole prompt in one ubatch when its compute buffer
     // and temporaries fit with the cache shrunk for them (each uncached expert is then uploaded once per prompt), else the

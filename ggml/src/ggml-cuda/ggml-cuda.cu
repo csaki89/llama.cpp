@@ -628,6 +628,9 @@ static std::unordered_set<ggml_backend_buffer_t> ggml_cuda_buf_reg[GGML_CUDA_MAX
 // dual-buffer fork (llama.cpp docs/DECISIONS.md 78): the device memory every pool of the process holds on a device (its
 // temporaries and cached buffers), the device's internal memory for the zones' budget (ggml_backend_dev_pool_memory)
 static std::atomic<int64_t> ggml_cuda_pool_dev_bytes[GGML_CUDA_MAX_DEVICES];
+// the zones' booking of the runtime temporaries on a device (ggml_backend_dev_pool_limit, 0: none): above it a pool frees its
+// cached buffers before it allocates, and a growth beyond it is logged
+static std::atomic<int64_t> ggml_cuda_pool_dev_limit[GGML_CUDA_MAX_DEVICES];
 
 static void ggml_cuda_pool_dev_add(int device, int64_t bytes) {
     if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
@@ -731,6 +734,20 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
+        // dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the pools stay within the zones' booking (the context trims them
+        // before a prompt and at the start of the generation, outside any graph capture); a growth beyond it is logged
+        const int64_t limit = ggml_cuda_pool_dev_limit[device].load();
+        {
+            const int64_t held = ggml_cuda_pool_dev_bytes[device].load();
+            if (limit > 0 && held + (int64_t) look_ahead_size > limit) {
+                static std::atomic<int> n_warned{0};
+                if (n_warned++ < 8) {
+                    GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: the runtime temporaries go %.1f MiB beyond their booking (%.1f MiB held, "
+                        "%.1f MiB more asked, %.1f MiB booked)\n", device, (held + (int64_t) look_ahead_size - limit)/1048576.0,
+                        held/1048576.0, look_ahead_size/1048576.0, limit/1048576.0);
+                }
+            }
+        }
         const int64_t t_malloc = ggml_time_us();
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
@@ -783,6 +800,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     size_t held_bytes() const override {
         return pool_size;
+    }
+
+    size_t trim() override {
+        const size_t before = pool_size;
+        clear_pool();
+        if (pool_size != before) {
+            invalidate_cuda_graphs();
+        }
+        return before - pool_size;
     }
 };
 
@@ -8168,6 +8194,42 @@ static int ggml_backend_cuda_op_timing_get(ggml_backend_t backend,
     return (int) t.recs.size();
 }
 
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the zones' booking of the runtime temporaries on the device (0: none)
+static void ggml_backend_cuda_dev_pool_limit(ggml_backend_dev_t dev, size_t bytes) {
+    const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    if (dctx->device >= 0 && dctx->device < GGML_CUDA_MAX_DEVICES) {
+        ggml_cuda_pool_dev_limit[dctx->device] = (int64_t) bytes;
+    }
+}
+
+// dual-buffer fork (llama.cpp docs/DECISIONS.md 79): the pools of a backend free their cached buffers (after its streams are
+// done); returns the bytes freed
+static size_t ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    size_t freed = 0;
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (ctx->streams[d][s] != nullptr) {
+                ggml_cuda_set_device(d);
+                CUDA_CHECK(cudaStreamSynchronize(ctx->streams[d][s]));
+            }
+        }
+    }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (ctx->pools[d][s]) {
+                ggml_cuda_set_device(d);
+                freed += ctx->pools[d][s]->trim();
+            }
+        }
+    }
+    ggml_cuda_set_device(ctx->device);
+    return freed;
+}
+
 // dual-buffer fork (llama.cpp docs/DECISIONS.md 78): the device memory the pools of the process hold on the device now
 static size_t ggml_backend_cuda_dev_pool_memory(ggml_backend_dev_t dev) {
     const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
@@ -8240,6 +8302,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_dev_pool_memory") == 0) {
         return (void *)ggml_backend_cuda_dev_pool_memory;
+    }
+    if (strcmp(name, "ggml_backend_dev_pool_limit") == 0) {
+        return (void *)ggml_backend_cuda_dev_pool_limit;
+    }
+    if (strcmp(name, "ggml_backend_pool_trim") == 0) {
+        return (void *)ggml_backend_cuda_pool_trim;
     }
     if (strcmp(name, "ggml_backend_op_timing_set") == 0) {
         return (void *)ggml_backend_cuda_op_timing_set;

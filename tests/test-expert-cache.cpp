@@ -852,6 +852,25 @@ static void test_prompt_ubatch(const std::string & path) {
             CHECK(d <= tol, "ubatch, budget %s MiB: the logits differ by %.3g > %.3g", k.headroom, d, tol);
         }
         CHECK(log_text.find(k.want) != std::string::npos, "ubatch, budget %s MiB, cap %s: %s", k.headroom, k.cap ? k.cap : "-", k.want);
+        // the prompt starts with the budget at zero or above, the ubatch the zones allowed in the line (docs/DECISIONS.md 79)
+        {
+            const char * key = "a batch of 600 tokens starts with the budget at ";
+            const size_t q = log_text.find(key);
+            const double b = q == std::string::npos ? -1.0 : atof(log_text.c_str() + q + strlen(key));
+            CHECK(q != std::string::npos && b >= 0.0, "ubatch, budget %s MiB: the prompt's admission line, the budget %.0f MiB", k.headroom, b);
+        }
+    }
+    // a budget below zero that nothing can make up (the test aid's fixed budget, -8 MiB): the batch is not run (decode returns
+    // 1), nothing crashes (docs/DECISIONS.md 79)
+    {
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "-8");
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+        std::vector<float> got;
+        log_text.clear();
+        const bool ran = run_ubatch(path, got);
+        printf("ubatch, budget -8 MiB: the prompt %s\n", ran ? "ran" : "was not run");
+        CHECK(!ran, "ubatch, budget -8 MiB: a batch below a zero budget is not run");
+        CHECK(log_text.find("the batch is not run") != std::string::npos, "ubatch, budget -8 MiB: the line of the refused batch");
     }
     set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
