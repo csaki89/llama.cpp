@@ -343,6 +343,18 @@ llama_context::llama_context(
         const char * env_legacy = getenv("LLAMA_FLEX_TEST_COPY_LEGACY");
         flex_test_copy_legacy = env_legacy && atoi(env_legacy) != 0;
     }
+    // op timing (docs/DECISIONS.md 77): LLAMA_OP_PROFILE=gen,prompt (or 1: both): the first generated token and the first
+    // large prompt batch of each request, every op timed on the device; LLAMA_OP_PROFILE_SKIP=N leaves out the first N
+    if (const char * env = getenv("LLAMA_OP_PROFILE")) {
+        const std::string v = env;
+        op_prof_gen    = v == "1" || v.find("gen") != std::string::npos;
+        op_prof_prompt = v == "1" || v.find("prompt") != std::string::npos;
+        op_prof_gen_next    = op_prof_gen;
+        op_prof_prompt_next = op_prof_prompt;
+        if (const char * sk = getenv("LLAMA_OP_PROFILE_SKIP")) {
+            op_prof_skip = std::max(0, atoi(sk));
+        }
+    }
     // the split profile of the first single-token graphs after the load and after each unpark (a parkable model only)
     if (const char * env = getenv("LLAMA_PARK_PROFILE")) {
         park_profile_n = std::max(0, atoi(env));
@@ -1081,6 +1093,7 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
     // nothing to compute is skipped (docs/DECISIONS.md 74)
     ggml_backend_sched_set_overlap(sched.get(), ecache != nullptr, false);
     ggml_backend_sched_set_skip_callback(sched.get(), ecache ? sched_skip_cpu : nullptr, this);
+    ggml_backend_sched_set_split_callback(sched.get(), ecache ? sched_split_stage : nullptr, this);
 }
 
 bool llama_context::zones_reserve(uint32_t n_tokens) {
@@ -1454,6 +1467,169 @@ void llama_context::ecache_compute_mode(uint32_t n_tokens) {
     }
 }
 
+void llama_context::ecache_stage_step(uint32_t n_tokens) {
+    if (!ecache || ecache->released() || parked || model.no_alloc() || cparams.training) {
+        return;
+    }
+    // the first ubatch of the batch decides (a prompt's batches are full ubatches but its last)
+    const int64_t n_ub = std::min<int64_t>(n_tokens, cparams.n_ubatch);
+    if (ecache->stage_wanted(n_ub)) {
+        stage_small_count = 0;
+        if (ecache->stage_bytes() > 0) {
+            return;
+        }
+        const int64_t need = (int64_t) ecache->stage_need();
+        if (zones_headroom_set) {
+            // the room from the cache (a prompt: whole layers, nothing uploaded again), then from the flex steps
+            for (int i = 0; i < 8 && zones_headroom - (int64_t) ecache->reserve() < need; ++i) {
+                if (!zones_take(need - (zones_headroom - (int64_t) ecache->reserve()))) {
+                    break;
+                }
+            }
+            if (zones_headroom - (int64_t) ecache->reserve() < need) {
+                if (!stage_warned) {
+                    stage_warned = true;
+                    LLAMA_LOG_WARN("%s: expert cache: no room for the prompt's staging area (%.0f MiB, the budget %.0f MiB): the prompt "
+                        "uploads by op offload\n", __func__, need / 1048576.0, zones_headroom / 1048576.0);
+                }
+                return;
+            }
+        }
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        if (ecache->stage_alloc()) {
+            if (zones_headroom_set) {
+                zones_headroom -= (int64_t) ecache->stage_bytes();
+            }
+            gf_res_prev_active = nullptr;
+        }
+        return;
+    }
+    // generation (the second small batch in a row): the staging area's room goes back to the cache; without the zones'
+    // budget nothing else takes it, it stays for the next prompt
+    if (zones_headroom_set && ecache->stage_bytes() > 0 && (int64_t) n_tokens <= llama_expert_cache::max_batch() &&
+            ++stage_small_count >= 2) {
+        const size_t b = ecache->stage_bytes();
+        if (sched) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        ecache->stage_free();
+        zones_headroom += (int64_t) b;
+        zones_retry_put_back = true;
+        gf_res_prev_active = nullptr;
+        LLAMA_LOG_INFO("%s: expert cache: generation: the prompt's staging area freed (%.0f MiB), its room to the cache\n", __func__,
+            b / 1048576.0);
+    }
+}
+
+void llama_context::sched_split_stage(ggml_backend_t backend, ggml_cgraph * graph, int split_id, void * user_data) {
+    GGML_UNUSED(split_id);
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (lctx->ecache) {
+        lctx->ecache->stage_split(backend, graph);
+    }
+}
+
+// the op profile of one ubatch (LLAMA_OP_PROFILE): every split on its own, each op timed on the device where the backend can
+// (CUDA/HIP: events around each op, no graphs), else each node alone on the host; per op type, per node name (the layer
+// index left out), per split. A split's time outside its ops: the launches, the waits (an upload, the CPU helper's result)
+void llama_context::op_profile_report(const char * what, uint32_t n_tokens, int64_t wall_us) {
+    const ggml_backend_sched_op_time    * ops    = nullptr;
+    const ggml_backend_sched_split_time * splits = nullptr;
+    int n_splits = 0;
+    const int n_ops = ggml_backend_sched_get_op_times(sched.get(), &ops, &splits, &n_splits);
+    if (n_ops == 0 && n_splits == 0) {
+        return;
+    }
+    const int n_b = ggml_backend_sched_get_n_backends(sched.get());
+    auto bname = [&](int id) {
+        return id >= 0 && id < n_b ? ggml_backend_name(ggml_backend_sched_get_backend(sched.get(), id)) : "?";
+    };
+    struct agg { double ms = 0, gap = 0; int n = 0, nodes = 0; bool dev = false; };
+    std::map<std::string, agg> by_op, by_name;
+    double dev_ms = 0, host_ms = 0, gap_ms = 0;
+    for (int i = 0; i < n_ops; ++i) {
+        const auto & r = ops[i];
+        const std::string be = bname(r.backend_id);
+        std::string op = std::string(ggml_op_name((ggml_op) r.op)) + (r.n_nodes > 1 ? format(" (fused %d)", r.n_nodes) : "") + " @" + be;
+        // the name without the layer index (attn_norm-12 -> attn_norm)
+        std::string nm = r.name;
+        const size_t dash = nm.find_last_of('-');
+        if (dash != std::string::npos && dash + 1 < nm.size() && nm.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
+            nm.resize(dash);
+        }
+        nm += " @" + be;
+        for (auto * a : { &by_op[op], &by_name[nm] }) {
+            a->ms += r.ms; a->gap += r.gap_ms; a->n++; a->nodes += r.n_nodes; a->dev = r.on_device != 0;
+        }
+        (r.on_device ? dev_ms : host_ms) += r.ms;
+        gap_ms += r.gap_ms;
+    }
+    double s_copy = 0, s_wall = 0, s_ops = 0;
+    for (int i = 0; i < n_splits; ++i) {
+        s_copy += splits[i].copy_ms;
+        s_wall += splits[i].wall_ms;
+        s_ops  += splits[i].op_ms;
+    }
+    LLAMA_LOG_INFO("op_profile: %s (%u tokens): %.2f ms with every split on its own; %d splits: compute %.2f ms (the ops %.2f ms: "
+        "device-timed %.2f ms, the device idle between them %.2f ms; host-timed %.2f ms), outside the ops %.2f ms (launches, waits), "
+        "input copies %.2f ms; %d op records\n", what, n_tokens, wall_us / 1000.0, n_splits, s_wall, s_ops, dev_ms, gap_ms, host_ms,
+        std::max(0.0, s_wall - s_ops), s_copy, n_ops);
+    auto top = [&](const std::map<std::string, agg> & m, const char * title, size_t n_max) {
+        std::vector<std::pair<std::string, agg>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+        for (size_t i = 0; i < v.size() && i < n_max; ++i) {
+            const auto & a = v[i].second;
+            LLAMA_LOG_INFO("op_profile: %s: %s %-48s %8.3f ms %5.1f%% in %4d (%.3f ms each, %d nodes)%s\n", what, title, v[i].first.c_str(),
+                a.ms, s_ops > 0 ? 100.0*a.ms/s_ops : 0.0, a.n, a.ms / std::max(1, a.n), a.nodes,
+                a.dev ? format(", device idle before them %.3f ms", a.gap).c_str() : " (host-timed)");
+        }
+        if (v.size() > n_max) {
+            double rest = 0;
+            int n_rest = 0;
+            for (size_t i = n_max; i < v.size(); ++i) {
+                rest += v[i].second.ms;
+                n_rest += v[i].second.n;
+            }
+            LLAMA_LOG_INFO("op_profile: %s: %s %-48s %8.3f ms %5.1f%% in %4d\n", what, title, "(the rest)", rest,
+                s_ops > 0 ? 100.0*rest/s_ops : 0.0, n_rest);
+        }
+    };
+    top(by_op, "by op:  ", 24);
+    top(by_name, "by name:", 32);
+    // the splits: every one if few, else the slowest; their sum per backend
+    std::vector<int> idx(n_splits);
+    for (int i = 0; i < n_splits; ++i) {
+        idx[i] = i;
+    }
+    if (n_splits > 24) {
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return splits[a].wall_ms + splits[a].copy_ms > splits[b].wall_ms + splits[b].copy_ms; });
+        idx.resize(16);
+        std::sort(idx.begin(), idx.end());
+    }
+    for (int i : idx) {
+        const auto & st = splits[i];
+        LLAMA_LOG_INFO("op_profile: %s: split %3d on %-8s %4d nodes from %-28s compute %7.3f ms (ops %7.3f, outside %6.3f), input copies "
+            "%6.3f ms (%d inputs)\n", what, st.split_id, bname(st.backend_id), st.n_nodes, st.first, st.wall_ms, st.op_ms,
+            std::max(0.0f, st.wall_ms - st.op_ms), st.copy_ms, st.n_inputs);
+    }
+    for (int b = 0; b < n_b; ++b) {
+        int n = 0;
+        double w = 0, o = 0, c = 0;
+        for (int i = 0; i < n_splits; ++i) {
+            if (splits[i].backend_id == b) {
+                n++; w += splits[i].wall_ms; o += splits[i].op_ms; c += splits[i].copy_ms;
+            }
+        }
+        if (n > 0) {
+            LLAMA_LOG_INFO("op_profile: %s: %s: %d splits, compute %.3f ms (ops %.3f, outside the ops %.3f: %.3f ms per split), input "
+                "copies %.3f ms%s\n", what, bname(b), n, w, o, std::max(0.0, w - o), std::max(0.0, w - o) / n, c,
+                n_splits > 24 && b == 0 ? format("; the %d slowest of %d splits above", (int) idx.size(), n_splits).c_str() : "");
+        }
+    }
+}
+
 void llama_context::zones_compute_booked() {
     // the compute buffer on the device is reserved again for the current KV size: the budget books the change; a smaller
     // one is memory back, the flex steps that are off are tried again after the reservation
@@ -1806,6 +1982,8 @@ void llama_context::ecache_report(int slot, int task) {
     }
     tok_have_bd     = false;
     tok_timing_next = true; // the first generated token of the next request
+    op_prof_gen_next    = op_prof_gen; // and its op timing
+    op_prof_prompt_next = op_prof_prompt;
     tok_dev_ops = tok_cpu_ops = 0;
     tok_ops[0] = -1;
 }
@@ -2985,11 +3163,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool ecache_mixed = ecache && !ecache->released() && !parked;
     const bool ecache_small = ecache_mixed && (int64_t) ubatch.n_tokens <= llama_expert_cache::max_batch();
     const bool tok_small    = moe_stats_gen && !parked && (int64_t) ubatch.n_tokens <= llama_expert_cache::max_batch();
-    const bool ecache_timed = ecache_small && moe_stats_gen && ecache->want_timing(); // a generated token
-    const bool plain_timed  = !ecache_mixed && tok_small && tok_timing_next;
+    // op timing (LLAMA_OP_PROFILE): this generated token or this large prompt batch, every op timed; it takes the place of
+    // the token's other timings (they come with the next token)
+    bool op_prof = false;
+    {
+        const bool large = (int64_t) ubatch.n_tokens > llama_expert_cache::max_batch() && !parked;
+        if ((tok_small && op_prof_gen_next) || (large && op_prof_prompt_next)) {
+            if (op_prof_skip > 0) {
+                op_prof_skip--;
+            } else {
+                op_prof = true;
+                (tok_small ? op_prof_gen_next : op_prof_prompt_next) = false;
+                ggml_backend_sched_set_op_timing(sched.get(), 1);
+            }
+        }
+    }
+    const bool ecache_timed = ecache_small && moe_stats_gen && ecache->want_timing() && !op_prof; // a generated token
+    const bool plain_timed  = !ecache_mixed && tok_small && tok_timing_next && !op_prof;
     const bool any_timed    = ecache_timed || plain_timed;
-    const bool ecache_wall  = ecache_small && moe_stats_gen && !ecache_timed && ecache_wall_next;
-    const bool plain_wall   = !ecache_mixed && tok_small && !plain_timed && tok_wall_next;
+    const bool ecache_wall  = ecache_small && moe_stats_gen && !ecache_timed && ecache_wall_next && !op_prof;
+    const bool plain_wall   = !ecache_mixed && tok_small && !plain_timed && tok_wall_next && !op_prof;
     if (any_timed) {
         ggml_backend_sched_set_overlap(sched.get(), ecache != nullptr, true);
     }
@@ -3002,15 +3195,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (ecache_mixed && !res->ec_stream.layers.empty()) {
         ecache->stream_begin(res->ec_stream, cparams.n_threads);
     }
+    // the prompt's staging: the staged layers of this graph (none: the split callback does nothing), the first uploads
+    if (ecache) {
+        static const std::vector<int> no_stage;
+        ecache->stage_begin(ecache_mixed ? res->ec_stage : no_stage);
+    }
 
     int64_t ops0[3] = { 0, 0, 0 };
     const bool count_ops = (ecache_wall || plain_wall) && tok_op_counts(ops0);
-    const int64_t t_graph0 = any_timed || ecache_wall || plain_wall ? ggml_time_us() : 0;
+    const int64_t t_graph0 = any_timed || ecache_wall || plain_wall || op_prof ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+    if (op_prof) {
+        ggml_backend_sched_synchronize(sched.get());
+        op_profile_report(tok_small ? "a generated token" : "a prompt batch", ubatch.n_tokens, ggml_time_us() - t_graph0);
     }
     if (ecache_wall || plain_wall) {
         // an overlapped token as a whole (the wait is the one the logits need anyway), its ops
@@ -3072,7 +3274,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ecache_wall_next = true;
         }
         // the mixed layers ran their two sides one after the other: no silent fallback
-        if (ecache_small && ecache->overlap() && ecache->has_mixed() && n_ot == 0 && !profiled && ecache_overlap_warned < 1 &&
+        if (ecache_small && ecache->overlap() && ecache->has_mixed() && n_ot == 0 && !profiled && !op_prof && ecache_overlap_warned < 1 &&
                 res->ec_stream.layers.empty()) {
             ecache_overlap_warned++;
             LLAMA_LOG_WARN("%s: expert cache: the scheduler did not overlap the device and the CPU side of the MoE layers%s\n", __func__,
@@ -3457,6 +3659,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // first the compute buffer of the expert cache's generation (a large batch books the large one: the zone step makes room)
     ecache_prompt = ecache && (int64_t) n_tokens_all > llama_expert_cache::max_batch();
     ecache_compute_mode(n_tokens_all);
+    ecache_stage_step(n_tokens_all);
     zones_step(n_tokens_all);
     zones_t_batch_us = ggml_time_us(); // the idle time before a shrink counts from here
 

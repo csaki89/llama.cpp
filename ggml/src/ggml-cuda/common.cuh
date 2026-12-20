@@ -1520,6 +1520,16 @@ struct ggml_backend_cuda_context {
         int64_t ops = 0, launches = 0, graph_launches = 0;
     } op_counts;
 
+    // dual-buffer fork: op timing (a measuring mode, ggml_backend_op_timing_set/_get): while on, every op (or fused group)
+    // the context launches is timed by an event pair on its stream, and no CUDA graph is used
+    struct op_timing_t {
+        bool on = false;
+        std::vector<cudaEvent_t> events; // a pool: two per record
+        size_t n_used = 0;
+        struct rec { const ggml_tensor * node; int n_nodes; int ev0, ev1; };
+        std::vector<rec> recs;
+    } op_timing;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

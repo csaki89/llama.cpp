@@ -53,6 +53,9 @@ llama_expert_cache_params llama_expert_cache_params::from_env() {
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_RESERVE_MIB")) { p.reserve_bytes = (size_t) std::max(0.0, atof(v)*1048576.0); }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS")) { p.prompt_banks = strcmp(v, "0") != 0; }
     if (const char * v = ec_env("LLAMA_EXPERT_CACHE_CPU_THREADS"))  { p.cpu_threads  = std::max(0, atoi(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_PROMPT_STAGE")) { p.prompt_stage = strcmp(v, "0") != 0; }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_STAGE_COVER"))  { p.stage_cover  = std::max(0.0f, (float) atof(v)); }
+    if (const char * v = ec_env("LLAMA_EXPERT_CACHE_STAGE_SLOTS"))  { p.stage_slots  = std::min(4, std::max(2, atoi(v))); }
     return p;
 }
 
@@ -266,6 +269,26 @@ struct llama_expert_cache::impl {
     // copy_experts lookups: the model tensor or its host instance -> (layer, index)
     std::map<const ggml_tensor *, std::pair<int, int>> by_tensor;
 
+    // the prompt's staging (docs/DECISIONS.md 77): slots of a layer's experts in the original layout on the device; a large
+    // prompt batch reads a layer's uncached experts from its slot, the copy stream fills the slots one layer ahead
+    ggml_context_ptr        sctx;
+    ggml_backend_buffer_ptr sbuf;
+    int                     s_n = 0;                // slots
+    size_t                  s_slot = 0;             // bytes of a slot
+    std::vector<int>        s_slot_of;              // by il: the layer's slot
+    std::map<const ggml_tensor *, int> s_view_il;   // a staging view -> its layer
+    std::map<std::string, int> s_view_name;         // its name -> its layer (an input copy of it on another backend)
+    std::vector<ggml_backend_event_t> s_ev_up, s_ev_free; // per slot: its upload done; its last reader done
+    std::vector<int>        s_user;                 // per slot: the position that uses it now (-1: none in this graph)
+    std::vector<bool>       s_freed;                // per slot: its free event recorded after its reader was queued
+    std::vector<int>        s_order;                // the staged layers of the current graph, in order
+    std::vector<int>        s_pos;                  // by il: its position in s_order, -1
+    size_t                  s_next = 0;             // the next position to upload
+    bool                    s_active = false;       // the current graph has staged layers
+    // since the last report: staged ubatches, their tokens, layer uploads, bytes; the uncached bytes of the layers once
+    uint64_t r_st_ubatches = 0, r_pp_staged = 0, r_st_layers = 0;
+    size_t   r_st_bytes = 0, r_st_once = 0;
+
     impl(const llama_model & model, ggml_backend_t dev_backend, const std::string & model_id, const llama_expert_cache_params & params) :
             model(model), params(params), model_id(model_id) {
         const auto & hp = model.hparams;
@@ -443,6 +466,7 @@ struct llama_expert_cache::impl {
 
     void release_device() {
         stream_wait();
+        stage_free();
         if (copy_backend) {
             ggml_backend_synchronize(copy_backend);
         }
@@ -1144,6 +1168,315 @@ struct llama_expert_cache::impl {
         hcv.notify_all();
     }
 
+    // the prompt's staging (docs/DECISIONS.md 77)
+
+    // a slot: every expert of the largest cached layer in the original layout (each weight padded to the alignment), then
+    // the largest expert of it and the MMQ read-past pad
+    size_t stage_slot_bytes() const {
+        const size_t align = ggml_backend_buft_get_alignment(dev_buft);
+        size_t res = 0;
+        for (int il : cached_il) {
+            const layer & L = layers[il];
+            size_t b = 0, tail = 0;
+            for (const ggml_tensor * s : L.src) {
+                b   += GGML_PAD(s->nb[2]*L.n_expert, align);
+                tail = std::max(tail, (size_t) s->nb[2]);
+            }
+            res = std::max(res, GGML_PAD(b + tail + EC_PAD, align));
+        }
+        return res;
+    }
+
+    int stage_n_slots() const {
+        return std::max(2, std::min(4, params.stage_slots));
+    }
+
+    size_t stage_need() const {
+        if (cached_il.empty()) {
+            return 0;
+        }
+        return GGML_PAD(stage_slot_bytes()*stage_n_slots(), ec_gran());
+    }
+
+    bool stage_wanted(int64_t n_tokens) const {
+        if (!params.prompt_stage || released || cached_il.empty() || n_tokens <= llama_expert_cache::max_batch() || prefill_on) {
+            return false;
+        }
+        // nearly every expert is selected: n_tokens x n_used selections over n_expert leave about exp(-cover) of them out
+        const double n_used = (double) model.hparams.n_expert_used_max();
+        return (double) n_tokens*n_used >= (double) params.stage_cover*layers[cached_il[0]].n_expert;
+    }
+
+    bool stage_alloc() {
+        if (sbuf) {
+            return true;
+        }
+        if (released || cached_il.empty() || !params.prompt_stage) {
+            return false;
+        }
+        const int    n    = stage_n_slots();
+        const size_t slot = stage_slot_bytes();
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(dev_buft, stage_need()));
+        if (!buf) {
+            LLAMA_LOG_WARN("%s: expert cache: allocating the prompt's staging area (%.0f MiB) failed: the prompt uploads by op offload\n",
+                __func__, stage_need() / 1048576.0);
+            return false;
+        }
+        ggml_backend_buffer_set_label(buf.get(), "expert cache staging");
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        // zeroed once: a slot only ever holds expert data (finite), what the MMQ reads past an expert is never a NaN
+        ggml_backend_buffer_clear(buf.get(), 0);
+        size_t n_t = 0;
+        for (int il : cached_il) {
+            n_t += layers[il].src.size();
+        }
+        ggml_init_params ip = { n_t*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
+        const size_t align = ggml_backend_buft_get_alignment(dev_buft);
+        s_slot_of.assign(layers.size(), -1);
+        s_view_il.clear();
+        for (size_t idx = 0; idx < cached_il.size(); ++idx) {
+            layer & L = layers[cached_il[idx]];
+            const int s = (int) (idx % n);
+            s_slot_of[L.il] = s;
+            size_t off = 0;
+            L.g.stage.clear();
+            for (size_t i = 0; i < L.src.size(); ++i) {
+                const ggml_tensor * src = L.src[i];
+                ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), src->type, src->ne[0], src->ne[1], L.n_expert);
+                GGML_ASSERT(t->nb[2] == src->nb[2]);
+                ggml_format_name(t, "ecache.stage.%s", L.w[i]->name);
+                if (ggml_backend_tensor_alloc(buf.get(), t, base + (size_t) s*slot + off) != GGML_STATUS_SUCCESS) {
+                    for (int jl : cached_il) {
+                        layers[jl].g.stage.clear();
+                    }
+                    s_view_il.clear();
+                    return false;
+                }
+                off += GGML_PAD(src->nb[2]*L.n_expert, align);
+                L.g.stage[L.w[i]] = t;
+                s_view_il[t] = L.il;
+                s_view_name[t->name] = L.il;
+            }
+        }
+        s_ev_up.assign(n, nullptr);
+        s_ev_free.assign(n, nullptr);
+        bool events = copy_backend != nullptr;
+        for (int s = 0; s < n && events; ++s) {
+            s_ev_up[s]   = ggml_backend_event_new(dev);
+            s_ev_free[s] = ggml_backend_event_new(dev);
+            events = s_ev_up[s] && s_ev_free[s];
+        }
+        if (!events) {
+            stage_free_events();
+        }
+        s_n    = n;
+        s_slot = slot;
+        s_user.assign(n, -1);
+        s_freed.assign(n, true);
+        sbuf = std::move(buf);
+        sctx = std::move(ctx);
+        gen++; // the graphs of the large batches read the slots now
+        LLAMA_LOG_INFO("%s: expert cache: the prompt's staging area: %d slots of %.0f MiB (%.0f MiB) on %s; a batch of %.0f or more tokens "
+            "reads the uncached experts from it, uploaded %s, one layer ahead\n", __func__, n, slot / 1048576.0,
+            ggml_backend_buffer_get_size(sbuf.get()) / 1048576.0, ggml_backend_dev_name(dev),
+            std::ceil(params.stage_cover*layers[cached_il[0]].n_expert / std::max<double>(1.0, model.hparams.n_expert_used_max())),
+            !s_ev_up.empty() && s_ev_up[0] ? "on the copy stream" : "on the compute stream");
+        return true;
+    }
+
+    void stage_free_events() {
+        for (auto * v : { &s_ev_up, &s_ev_free }) {
+            for (ggml_backend_event_t & e : *v) {
+                if (e) {
+                    ggml_backend_event_free(e);
+                    e = nullptr;
+                }
+            }
+        }
+    }
+
+    size_t stage_bytes() const {
+        return sbuf ? ggml_backend_buffer_get_size(sbuf.get()) : 0;
+    }
+
+    void stage_free() {
+        if (!sbuf) {
+            return;
+        }
+        if (copy_backend) {
+            ggml_backend_synchronize(copy_backend);
+        }
+        ggml_backend_synchronize(dev_backend);
+        stage_free_events();
+        s_ev_up.clear();
+        s_ev_free.clear();
+        for (int il : cached_il) {
+            layers[il].g.stage.clear();
+        }
+        s_view_il.clear();
+        s_view_name.clear();
+        s_order.clear();
+        s_next = 0;
+        sbuf.reset();
+        sctx.reset();
+        gen++;
+    }
+
+    bool stage_events() const {
+        return copy_backend && !s_ev_up.empty() && s_ev_up[0];
+    }
+
+    // the uncached experts of the layer at position q into its slot (on the copy stream after the slot's last reader, else
+    // on the compute stream in order), grouped into runs of consecutive experts
+    void stage_issue(size_t q) {
+        layer & L = layers[s_order[q]];
+        const int s = s_slot_of[L.il];
+        const bool ev = stage_events();
+        ggml_backend_t up = ev ? copy_backend : dev_backend;
+        if (ev) {
+            ggml_backend_event_wait(copy_backend, s_ev_free[s]);
+        }
+        size_t bytes = 0;
+        for (int first = 0; first < L.n_expert; ) {
+            if (L.h_cpu[first] < 0) {
+                first++;
+                continue;
+            }
+            int last = first;
+            while (last + 1 < L.n_expert && L.h_cpu[last + 1] >= 0) {
+                last++;
+            }
+            for (size_t i = 0; i < L.src.size(); ++i) {
+                const size_t eb = L.src[i]->nb[2];
+                ggml_backend_tensor_set_async(up, L.g.stage.at(L.w[i]), (const uint8_t *) L.src[i]->data + first*eb, first*eb,
+                    (size_t) (last + 1 - first)*eb);
+                bytes += (size_t) (last + 1 - first)*eb;
+            }
+            first = last + 1;
+        }
+        if (ev) {
+            ggml_backend_event_record(s_ev_up[s], copy_backend);
+        }
+        s_user[s]  = (int) q;
+        s_freed[s] = false;
+        r_st_layers++;
+        r_st_bytes += bytes;
+    }
+
+    // the uploads that can start: in order, each into a slot whose last reader is queued and marked free, at most s_n ahead
+    void stage_issue_ready(size_t pos) {
+        while (s_next < s_order.size() && s_next < pos + (size_t) s_n) {
+            const int s = s_slot_of[s_order[s_next]];
+            if (!s_freed[s]) {
+                break;
+            }
+            stage_issue(s_next++);
+        }
+    }
+
+    void stage_begin(const std::vector<int> & order) {
+        s_order.clear();
+        s_next   = 0;
+        s_active = false;
+        if (!sbuf || order.empty() || released) {
+            return;
+        }
+        s_active = true;
+        s_order  = order;
+        s_pos.assign(layers.size(), -1);
+        for (size_t q = 0; q < s_order.size(); ++q) {
+            s_pos[s_order[q]] = (int) q;
+        }
+        // every slot is free once the work queued so far is done (the previous graphs read them)
+        for (int s = 0; s < s_n; ++s) {
+            if (stage_events()) {
+                ggml_backend_event_record(s_ev_free[s], dev_backend);
+            }
+            s_user[s]  = -1;
+            s_freed[s] = true;
+        }
+        r_st_ubatches++;
+        size_t once = 0; // the uncached experts of the staged layers: what one upload of each is
+        for (int il : s_order) {
+            for (int e = 0; e < layers[il].n_expert; ++e) {
+                once += layers[il].h_cpu[e] >= 0 ? layers[il].expert_bytes : 0;
+            }
+        }
+        r_st_once = std::max(r_st_once, once);
+        // the first layers' uploads overlap the graph's start (embeddings, the first attention)
+        stage_issue_ready(0);
+    }
+
+    // the layer of a staging view read by a node: the view itself, or its input copy on another backend (the scheduler
+    // names it "<backend>#<name>#<n>": the CPU as the device, whose host views a GPU's op offload copies)
+    int stage_view_layer(const ggml_tensor * w) const {
+        const auto it = s_view_il.find(w);
+        if (it != s_view_il.end()) {
+            return it->second;
+        }
+        const char * h = strchr(w->name, '#');
+        const char * e = h ? strrchr(w->name, '#') : nullptr;
+        if (!h || e <= h) {
+            return -1;
+        }
+        const auto in = s_view_name.find(std::string(h + 1, e));
+        return in != s_view_name.end() ? in->second : -1;
+    }
+
+    void stage_split(ggml_backend_t backend, ggml_cgraph * graph) {
+        if (s_order.empty() || !sbuf) {
+            return;
+        }
+        int found[8];
+        int n_found = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(graph) && n_found < 8; ++i) {
+            const ggml_tensor * t = ggml_graph_node(graph, i);
+            if (t->op != GGML_OP_MUL_MAT_ID || !t->src[0]) {
+                continue;
+            }
+            const int il = stage_view_layer(t->src[0]);
+            if (il < 0 || s_pos[il] < 0) {
+                continue;
+            }
+            const int p = s_pos[il];
+            if (n_found == 0 || found[n_found - 1] != p) {
+                found[n_found++] = p;
+            }
+        }
+        if (n_found > 0 && backend != dev_backend) {
+            // another backend copies the slots as its inputs: its earlier copies are done before a slot is filled again
+            ggml_backend_synchronize(backend);
+        }
+        for (int k = 0; k < n_found; ++k) {
+            const size_t p = (size_t) found[k];
+            // the readers of the slots before this position are queued: their slots are free once the device gets here
+            for (int s = 0; s < s_n; ++s) {
+                if (!s_freed[s] && s_user[s] >= 0 && (size_t) s_user[s] < p) {
+                    if (stage_events()) {
+                        ggml_backend_event_record(s_ev_free[s], dev_backend);
+                    }
+                    s_freed[s] = true;
+                }
+            }
+            // this layer's upload (queued ahead, or now), the next ones, then the device waits for this layer's
+            if (s_next <= p) {
+                stage_issue_ready(p);
+            }
+            GGML_ASSERT(s_next > p && "expert cache: a staged layer without its upload");
+            stage_issue_ready(p + 1);
+            if (backend == dev_backend) {
+                if (stage_events()) {
+                    ggml_backend_event_wait(dev_backend, s_ev_up[s_slot_of[s_order[p]]]);
+                }
+            } else {
+                // another backend reads the slot (the CPU as the device: a GPU's op offload copies it as an input next)
+                ggml_backend_synchronize(stage_events() ? copy_backend : dev_backend);
+            }
+        }
+    }
+
     // the counters' expected hit share (the cached experts' part of all), and the prompt's mixed path by it
     bool update_prefill() {
         double hit = 0, all = 0;
@@ -1488,8 +1821,14 @@ bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
         return false;
     }
     if (!generation) {
-        // the prompt: its large batches on the old path unless the mixed path takes them, the small ones (its tail) mixed
-        (n_tokens > max_batch() && !pimpl->prefill_on ? pimpl->r_pp_old : pimpl->r_pp_mixed) += n_tokens;
+        // the prompt: its large batches staged or on the old path unless the mixed path takes them, the small ones (its tail)
+        // mixed
+        if (n_tokens > max_batch() && !pimpl->prefill_on) {
+            (pimpl->s_active ? pimpl->r_pp_staged : pimpl->r_pp_old) += n_tokens;
+        } else {
+            pimpl->r_pp_mixed += n_tokens;
+        }
+        pimpl->s_active = false;
         return false;
     }
     pimpl->win_tokens += n_tokens;
@@ -1554,6 +1893,27 @@ void llama_expert_cache::set_token_wall(int64_t wall_us) {
     pimpl->tok_wall_us = wall_us;
 }
 
+const llama_expert_cache_layer * llama_expert_cache::stage_layer(int il, int64_t n_tokens) const {
+    const auto & P = *pimpl;
+    if (!P.sbuf || il < 0 || il >= (int) P.layers.size() || !P.layers[il].ok || !P.stage_wanted(n_tokens)) {
+        return nullptr;
+    }
+    const auto & L = P.layers[il];
+    // a layer with every expert cached reads the banks only (the prompt's old path takes it, nothing to upload)
+    if (L.k >= L.n_expert || L.g.stage.empty()) {
+        return nullptr;
+    }
+    return &L.g;
+}
+
+bool   llama_expert_cache::stage_wanted(int64_t n_tokens) const { return pimpl->stage_wanted(n_tokens); }
+size_t llama_expert_cache::stage_need() const { return pimpl->stage_need(); }
+size_t llama_expert_cache::stage_bytes() const { return pimpl->stage_bytes(); }
+bool   llama_expert_cache::stage_alloc() { return pimpl->stage_alloc(); }
+void   llama_expert_cache::stage_free() { pimpl->stage_free(); }
+void   llama_expert_cache::stage_begin(const std::vector<int> & order) { pimpl->stage_begin(order); }
+void   llama_expert_cache::stage_split(ggml_backend_t backend, ggml_cgraph * graph) { pimpl->stage_split(backend, graph); }
+
 int64_t llama_expert_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     if (pimpl->released || backend != pimpl->dev_backend) {
         return 0;
@@ -1594,7 +1954,7 @@ std::vector<int> llama_expert_cache::cached(int il) const {
 
 void llama_expert_cache::report(int slot, int task) {
     auto & P = *pimpl;
-    if (P.cached_il.empty() || (P.r_tokens == 0 && P.r_pp_old == 0 && P.r_pp_mixed == 0 && P.r_resizes == 0)) {
+    if (P.cached_il.empty() || (P.r_tokens == 0 && P.r_pp_old == 0 && P.r_pp_mixed == 0 && P.r_pp_staged == 0 && P.r_resizes == 0)) {
         return;
     }
     P.read_counts(); // the window still open
@@ -1638,8 +1998,16 @@ void llama_expert_cache::report(int slot, int task) {
     }
     // the prompt: the tokens of its large batches on the old path (op offload) and of the batches on the mixed path
     std::string pp;
+    if (P.r_pp_staged > 0) {
+        // each uncached expert once per staged ubatch: a prompt in one ubatch uploads it once (docs/DECISIONS.md 77)
+        pp = format("%llu tokens staged in %llu ubatches (the cached experts from the banks, each uncached one uploaded once per "
+            "ubatch: %.0f MiB = %.2f x the uncached experts' %.0f MiB, %llu layer uploads, no id readback)",
+            (unsigned long long) P.r_pp_staged, (unsigned long long) P.r_st_ubatches, P.r_st_bytes / 1048576.0,
+            P.r_st_once ? (double) P.r_st_bytes / P.r_st_once : 0.0, P.r_st_once / 1048576.0, (unsigned long long) P.r_st_layers);
+    }
     if (P.r_pp_old > 0) {
-        pp = format("%llu tokens on the old path (op offload; %s)", (unsigned long long) P.r_pp_old,
+        pp += pp.empty() ? "" : ", ";
+        pp += format("%llu tokens on the old path (op offload; %s)", (unsigned long long) P.r_pp_old,
             P.params.prompt_banks ? "the cached experts read from the banks, the others uploaded" : "the cached experts copied into the upload");
     }
     if (P.r_pp_mixed > 0) {
@@ -1683,7 +2051,9 @@ void llama_expert_cache::report(int slot, int task) {
             P.g_pairs, P.tok_wall_us / 1000.0);
     }
     P.r_tokens = P.r_windows = 0;
-    P.r_pp_old = P.r_pp_mixed = 0;
+    P.r_pp_old = P.r_pp_mixed = P.r_pp_staged = 0;
+    P.r_st_ubatches = P.r_st_layers = 0;
+    P.r_st_bytes = P.r_st_once = 0;
     P.timing_next = true; // the first generated token of the next request
     P.pair_cpu_us = P.pair_dev_us = P.pair_copy_us = 0;
 }

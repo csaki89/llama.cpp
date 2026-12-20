@@ -35,6 +35,10 @@ struct llama_expert_cache_params {
                                    // runs the token in its queue, a host thread computes the CPU side, the device waits in memory)
     bool        prompt_banks = true; // LLAMA_EXPERT_CACHE_PROMPT_BANKS: the old path of the prompt reads the cached experts from
                                      // the banks and uploads the others only (0: copies the cached ones into the upload)
+    bool        prompt_stage = true; // LLAMA_EXPERT_CACHE_PROMPT_STAGE: a large prompt batch reads the uncached experts from a
+                                     // device staging area the copy stream fills one layer ahead (0: the op offload)
+    float       stage_cover  = 4.0f; // LLAMA_EXPERT_CACHE_STAGE_COVER: ... when tokens x used experts >= this x the experts
+    int         stage_slots  = 2;  // LLAMA_EXPERT_CACHE_STAGE_SLOTS: layers the staging area holds (2..4)
     int         cpu_threads = 0;   // LLAMA_EXPERT_CACHE_CPU_THREADS: the threads of the CPU side in generation (0: the context's)
     size_t      reserve_bytes = 0; // LLAMA_EXPERT_CACHE_RESERVE_MIB: device memory the cache leaves free for other users of the
                                    // device, on top of the zones' margin
@@ -70,6 +74,10 @@ struct llama_expert_cache_layer {
     std::map<const ggml_tensor *, ggml_tensor *> dev;
     std::map<const ggml_tensor *, ggml_tensor *> host;
 
+    // the prompt's staging (a large batch, docs/DECISIONS.md 77): the model tensor -> its view in the layer's staging slot
+    // (every expert of the layer in the original layout; only the uncached ones are uploaded there)
+    std::map<const ggml_tensor *, ggml_tensor *> stage;
+
     // the counts of the selections (generation), on the device: cnt += the column sums of onehot[ids]
     ggml_tensor * cnt    = nullptr; // F32 [1, n_expert]
     ggml_tensor * onehot = nullptr; // F32 [n_expert, n_expert], the identity
@@ -96,6 +104,22 @@ public:
     // the layer's banks for the prompt's old path (a large batch: the cached experts read from the banks, the others uploaded),
     // nullptr if none (no cached expert, LLAMA_EXPERT_CACHE_PROMPT_BANKS=0, or the mixed path takes the batch)
     const llama_expert_cache_layer * prompt_layer(int il, int64_t n_tokens) const;
+
+    // the prompt's staging (docs/DECISIONS.md 77): a batch of n_tokens reads the layer's uncached experts from the staging
+    // area (they are uploaded once per ubatch, one layer ahead on the copy stream, no id readback); nullptr: the op offload
+    const llama_expert_cache_layer * stage_layer(int il, int64_t n_tokens) const;
+    // a batch of n_tokens would use the staging (its size covers the experts), whether it is allocated or not
+    bool stage_wanted(int64_t n_tokens) const;
+    // the device memory the staging area needs, and what it holds now
+    size_t stage_need() const;
+    size_t stage_bytes() const;
+    // allocate / free the staging area (the caller made room for it in the budget); false: no memory, the op offload stays
+    bool stage_alloc();
+    void stage_free();
+    // before the compute of a graph: its staged layers in order (the uploads of the first ones start now)
+    void stage_begin(const std::vector<int> & order);
+    // the scheduler's split callback: the split's staged layers wait for their uploads, the next ones are queued
+    void stage_split(ggml_backend_t backend, ggml_cgraph * graph);
 
     // the stream path takes an ubatch of n_tokens (generation): the device runs the CPU side's exchange
     bool stream(int64_t n_tokens) const;

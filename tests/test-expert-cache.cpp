@@ -174,7 +174,7 @@ static float test_val(uint32_t & s) {
     return ((float) ((s >> 8) & 0xffff) / 65535.0f - 0.5f) * 0.5f;
 }
 
-static bool write_model(const std::string & path) {
+static bool write_model(const std::string & path, int n_layer = ::n_layer) {
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "llama");
     gguf_set_val_str(g, "general.name", "expert cache test");
@@ -589,9 +589,49 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         }
         set_env("LLAMA_EXPERT_CACHE", nullptr);
         set_env("LLAMA_EXPERT_CACHE_MAX_MIB", "0.07");
+
+        // the default: the staging (docs/DECISIONS.md 77), the uncached experts uploaded once per ubatch into the staging
+        // slots, one layer ahead; with the op profile of a prompt batch and a generated token
+        std::vector<float> got_st;
+        set_env("LLAMA_OP_PROFILE", "gen,prompt");
+        log_text.clear();
+        CHECK(run(path, gpu, got_st, false, false, true), "%s: the prompts staged", where);
+        set_env("LLAMA_OP_PROFILE", nullptr);
+        double d = max_diff(ref_pp, got_st);
+        printf("%s, the prompt staged: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_pp);
+        CHECK(d <= tol_pp, "%s, the prompt staged: the logits differ by %.3g > %.3g", where, d, tol_pp);
+        CHECK(log_text.find("the prompt's staging area: 2 slots of") != std::string::npos, "%s: the staging area", where);
+        // two requests in the report: two ubatches, each uncached expert uploaded once in each (the swaps between the requests
+        // change which are uncached: up to 2 x the larger set); the last layer computes the output token only (not staged)
+        {
+            const size_t p0 = log_text.find("96 tokens staged in 2 ubatches (the cached experts from the banks, each uncached one uploaded once per ubatch");
+            const size_t p1 = p0 == std::string::npos ? p0 : log_text.find(" = ", p0);
+            const double x  = p1 == std::string::npos ? -1.0 : atof(log_text.c_str() + p1 + 3);
+            CHECK(x >= 1.0 && x <= 2.0 + 1e-9 && log_text.find("2 layer uploads, no id readback", p0) != std::string::npos,
+                "%s: the prompt staged, the uncached experts once per ubatch (%.2f x)", where, x);
+        }
+        CHECK(log_text.find("tokens on the old path") == std::string::npos, "%s: no prompt batch on the old path", where);
+        if (gpu) { // the CPU as the device: its bank and staging views are host memory, the GPU's op offload reads them
+            CHECK(log_text.find("id readbacks") == std::string::npos || log_text.find(" 0 id readbacks") != std::string::npos,
+                "%s: no id readback in the staged prompt", where);
+        }
+        CHECK(log_text.find("op_profile: a prompt batch (48 tokens):") != std::string::npos, "%s: the op profile of a prompt batch", where);
+        CHECK(log_text.find("op_profile: a generated token (1 tokens):") != std::string::npos, "%s: the op profile of a token", where);
+        CHECK(log_text.find("op_profile: a prompt batch: by op:   MUL_MAT_ID") != std::string::npos, "%s: the op profile by op", where);
+        CHECK(log_text.find("op_profile: a prompt batch: by name: ffn_moe_stage_") != std::string::npos ||
+            log_text.find("ffn_moe_stage_") != std::string::npos, "%s: the staged products in the op profile", where);
+        if (getenv("TEST_EXPERT_CACHE_PROFILE")) {
+            for (size_t p0 = log_text.find("op_profile:"); p0 != std::string::npos; p0 = log_text.find("op_profile:", p0 + 1)) {
+                const size_t e = log_text.find('\n', p0);
+                printf("  %s\n", log_text.substr(p0, e - p0).c_str());
+            }
+        }
+
+        // the old path (LLAMA_EXPERT_CACHE_PROMPT_STAGE=0): the op offload, the cached experts from the banks
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_STAGE", "0");
         log_text.clear();
         CHECK(run(path, gpu, got_pp, false, false, true), "%s: the prompts with the cache", where);
-        double d = max_diff(ref_pp, got_pp);
+        d = max_diff(ref_pp, got_pp);
         printf("%s, the prompt's old path from the banks: max |logit difference| %.3g (tolerance %.3g)\n", where, d, tol_pp);
         CHECK(d <= tol_pp, "%s, the prompt from the banks: the logits differ by %.3g > %.3g", where, d, tol_pp);
         CHECK(log_text.find("tokens on the old path (op offload; the cached experts read from the banks") != std::string::npos,
@@ -608,6 +648,7 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
         CHECK(d <= tol_pp, "%s, the prompt with the copies: the logits differ by %.3g > %.3g", where, d, tol_pp);
         CHECK(log_text.find("the cached experts copied into the upload") != std::string::npos, "%s: the copies' line", where);
         set_env("LLAMA_EXPERT_CACHE_PROMPT_BANKS", nullptr);
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_STAGE", nullptr);
         set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
         set_env("LLAMA_EXPERT_CACHE_PREFILL", "1");
     }
@@ -686,6 +727,46 @@ static void test_mixed(const std::string & path, const std::string & dir, bool g
     set_env("LLAMA_EXPERT_CACHE_PREFILL", nullptr);
 }
 
+// the prompt's staging with more staged layers than slots (docs/DECISIONS.md 77): a deeper model (the last layer computes the
+// output token only, it is not staged), two requests with 48-token prompts, 2 and 3 slots; the logits against the old
+// placement, every staged layer uploaded once per ubatch
+static void test_stage(const std::string & path, bool gpu, int n_layer_model) {
+    const char * where = gpu ? "GPU" : "CPU as the device";
+    set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", gpu ? nullptr : "cpu");
+    set_env("LLAMA_EXPERT_CACHE_DIR", nullptr);
+    std::vector<float> ref, ref_dev;
+    set_env("LLAMA_EXPERT_CACHE", "0");
+    CHECK(run(path, gpu, ref, false, false, true), "%s, staging: the prompts without the cache", where);
+    double tol = 1e-3*std::max(1.0, max_abs(ref));
+    if (gpu) {
+        CHECK(run(path, gpu, ref_dev, true, false, true), "%s, staging: the prompts with the experts on the GPU", where);
+        tol += 1.25*max_diff(ref, ref_dev);
+    }
+    set_env("LLAMA_EXPERT_CACHE", nullptr);
+    for (const char * slots : { "2", "3" }) {
+        for (const char * mib : { "0.000001", "0.3" }) { // no expert cached (every one staged), and part of them
+            set_env("LLAMA_EXPERT_CACHE_STAGE_SLOTS", slots);
+            set_env("LLAMA_EXPERT_CACHE_MAX_MIB", mib);
+            std::vector<float> got;
+            log_text.clear();
+            CHECK(run(path, gpu, got, false, false, true), "%s, staging, %s slots, %s MiB: the prompts", where, slots, mib);
+            const double d = max_diff(ref, got);
+            printf("%s, staging, %d layers, %s slots, cache %s MiB: max |logit difference| %.3g (tolerance %.3g)\n", where,
+                n_layer_model, slots, mib, d, tol);
+            CHECK(d <= tol, "%s, staging, %s slots, %s MiB: the logits differ by %.3g > %.3g", where, slots, mib, d, tol);
+            const std::string area = std::string("the prompt's staging area: ") + slots + " slots of";
+            CHECK(log_text.find(area) != std::string::npos, "%s, staging, %s slots: the area", where, slots);
+            const std::string ups = std::to_string(2*(n_layer_model - 1)) + " layer uploads, no id readback";
+            CHECK(log_text.find("96 tokens staged in 2 ubatches") != std::string::npos && log_text.find(ups) != std::string::npos,
+                "%s, staging, %s slots, %s MiB: every staged layer once per ubatch (%s)", where, slots, mib, ups.c_str());
+            CHECK(log_text.find("runs the old way") == std::string::npos, "%s, staging: no layer runs the old way", where);
+        }
+    }
+    set_env("LLAMA_EXPERT_CACHE_STAGE_SLOTS", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_MAX_MIB", nullptr);
+    set_env("LLAMA_EXPERT_CACHE_TEST_DEVICE", nullptr);
+}
+
 int main() {
     test_policy();
 
@@ -704,8 +785,16 @@ int main() {
     llama_backend_init();
 
     // the CPU playing the device: the host copies of the dual buffer in the CPU buffer
+    const std::string path_deep = (tmp / "test-expert-cache-deep.gguf").string();
+    const int n_layer_deep = 6;
+    if (!write_model(path_deep, n_layer_deep)) {
+        fprintf(stderr, "cannot write %s\n", path_deep.c_str());
+        return 1;
+    }
+
     set_env("LLAMA_TEST_DUAL_CPU_HOST", "1");
     test_mixed(path, dir, false);
+    test_stage(path_deep, false, n_layer_deep);
     set_env("LLAMA_TEST_DUAL_CPU_HOST", nullptr);
 
     bool has_gpu = false;
@@ -715,12 +804,14 @@ int main() {
     }
     if (has_gpu) {
         test_mixed(path, dir, true);
+        test_stage(path_deep, true, n_layer_deep);
     } else {
         printf("no GPU in this build: the GPU part is skipped\n");
     }
 
     llama_backend_free();
     std::filesystem::remove(path);
+    std::filesystem::remove(path_deep);
     std::filesystem::remove_all(dir);
 
     if (n_fail > 0) {

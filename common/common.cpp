@@ -1294,8 +1294,38 @@ static void common_expert_cache_placement(common_params & params, llama_model_pa
     COM_INF("%s: expert cache: the experts of the MoE layers stay in host memory, the rest is placed on the devices\n", __func__);
 }
 
+// expert cache, the prompt (docs/DECISIONS.md 77): a prompt batch uploads the uncached experts of every layer once, so a
+// prompt in one ubatch uploads them once; LLAMA_EXPERT_CACHE_PROMPT_UBATCH (default 4096, 0: as given) raises the batch and
+// the ubatch to it (at most the context), before the fit (its compute buffer is booked with that size)
+static void common_expert_cache_prompt_ubatch(const common_params & params, llama_context_params & cparams) {
+    const char * env_ec = getenv("LLAMA_EXPERT_CACHE");
+    // without flash attention the attention scores of a large ubatch take a compute buffer of n_kv x n_ubatch per head
+    if ((env_ec && strcmp(env_ec, "0") == 0) || params.model.path.empty() || params.embedding || cparams.embeddings ||
+            cparams.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED || common_gguf_n_expert(params.model.path) == 0) {
+        return;
+    }
+    const char * env = getenv("LLAMA_EXPERT_CACHE_PROMPT_UBATCH");
+    uint32_t want = env ? (uint32_t) std::max(0, atoi(env)) : 4096;
+    if (want == 0) {
+        return;
+    }
+    if (cparams.n_ctx > 0) {
+        want = std::min(want, cparams.n_ctx);
+    }
+    if (cparams.n_ubatch >= want && cparams.n_batch >= want) {
+        return;
+    }
+    COM_INF("%s: expert cache: the prompt in ubatches of %u tokens (were %u, batch %u): each uncached expert is uploaded once per "
+        "ubatch (LLAMA_EXPERT_CACHE_PROMPT_UBATCH)\n", __func__, want, cparams.n_ubatch, cparams.n_batch);
+    cparams.n_batch  = std::max(cparams.n_batch, want);
+    cparams.n_ubatch = std::max(cparams.n_ubatch, want);
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     common_expert_cache_placement(params, mparams);
+    common_expert_cache_prompt_ubatch(params, cparams);
+    params.n_batch  = (int32_t) cparams.n_batch;
+    params.n_ubatch = (int32_t) cparams.n_ubatch;
 
     if (!params.fit_params) {
         return;

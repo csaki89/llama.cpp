@@ -995,6 +995,8 @@ public:
 
     // the expert cache's stream path: the CPU side of its mixed layers (computed by the cache's helper thread)
     llama_ec_stream_graph ec_stream;
+    // the expert cache's prompt staging: the staged layers of the graph, in order (docs/DECISIONS.md 77)
+    std::vector<int> ec_stage;
 
     ggml_context_ptr ctx_compute;
 
@@ -1251,8 +1253,10 @@ struct llm_graph_context {
 
     // the expert cache data of a MoE layer for the mixed path, nullptr for the old path (a reason is logged once)
     // the layer's mixed path (or with prompt: the banks of the prompt's old path), nullptr if it runs the old way
+    // mode 0: the mixed path (graph_layer), 1: the prompt's old path from the banks (prompt_layer), 2: the prompt's staging
+    // (stage_layer)
     const llama_expert_cache_layer * build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws,
-            bool prompt = false) const;
+            int mode = 0) const;
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     ggml_tensor * build_moe_cache_slots(

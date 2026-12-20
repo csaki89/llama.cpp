@@ -1424,6 +1424,7 @@ void llm_graph_result::reset() {
     fused_nodes.clear();
     hdmd_inputs.clear();
     ec_stream.clear();
+    ec_stage.clear();
 
     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
 
@@ -2678,9 +2679,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     const llama_expert_cache_layer * ec = slots == nullptr ? build_moe_ecache_layer(il, n_tokens,
         { up_exps, gate_exps, gate_up_exps, down_exps }) : nullptr;
+    // the prompt's staging (docs/DECISIONS.md 77): the uncached experts from the layer's staging slot
+    const llama_expert_cache_layer * ecs = slots == nullptr && ec == nullptr ? build_moe_ecache_layer(il, n_tokens,
+        { up_exps, gate_exps, gate_up_exps, down_exps }, 2) : nullptr;
     // the prompt's old path of a cached layer: the cached experts from the banks (docs/DECISIONS.md 75)
-    const llama_expert_cache_layer * ecp = slots == nullptr && ec == nullptr ? build_moe_ecache_layer(il, n_tokens,
-        { up_exps, gate_exps, gate_up_exps, down_exps }, true) : nullptr;
+    const llama_expert_cache_layer * ecp = slots == nullptr && ec == nullptr && ecs == nullptr ? build_moe_ecache_layer(il, n_tokens,
+        { up_exps, gate_exps, gate_up_exps, down_exps }, 1) : nullptr;
 
     auto pick = [](const std::map<const ggml_tensor *, ggml_tensor *> & m, ggml_tensor * t) -> ggml_tensor * {
         if (t == nullptr) {
@@ -2691,9 +2695,50 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * moe_out = nullptr;
-    if (ec == nullptr && ecp == nullptr) {
+    if (ec == nullptr && ecp == nullptr && ecs == nullptr) {
         moe_out = experts_sum(cur, up_exps, gate_exps, gate_up_exps, down_exps, up_exps_b, gate_exps_b, gate_up_exps_b, down_exps_b,
             selected_experts, selected_experts, slots, weights, "ffn_moe_");
+    } else if (ecs != nullptr) {
+        // the prompt's staging (docs/DECISIONS.md 77): the cached experts read from the banks, the others from the layer's
+        // staging slot, which the cache's copy stream filled with every uncached expert of the layer (no id readback: a large
+        // batch selects nearly all of them); each selection is computed once, the -1 rows of either sum are zero
+        const int64_t n_used = selected_experts->ne[0];
+        ggml_tensor * ids    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * ids_st = ids;
+        ggml_tensor * out_bank = nullptr;
+        if (ecs->k > 0) {
+            ggml_tensor * ids_1d   = ggml_reshape_1d(ctx0, ids, n_used*n_tokens);
+            ggml_tensor * ids_bank = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ecs->slot_neg, ids_1d), n_used, n_tokens);
+            ggml_tensor * ids_bias = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ecs->id_cached, ids_1d), n_used, n_tokens);
+            ids_st = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ecs->cpu_id, ids_1d), n_used, n_tokens);
+            cb(ids_bank, "ffn_moe_ids_bank", il);
+            cb(ids_st, "ffn_moe_ids_stage", il);
+            for (ggml_tensor * t : { ids_bank, ids_bias, ids_st }) {
+                ggml_build_forward_expand(gf, t);
+            }
+            out_bank = experts_sum(cur,
+                pick(ecs->bank, up_exps), pick(ecs->bank, gate_exps), pick(ecs->bank, gate_up_exps), pick(ecs->bank, down_exps),
+                pick(ecs->dev, up_exps_b), pick(ecs->dev, gate_exps_b), pick(ecs->dev, gate_up_exps_b), pick(ecs->dev, down_exps_b),
+                ids_bank, ids_bias, nullptr, weights, "ffn_moe_bank_", false, true);
+            ggml_build_forward_expand(gf, out_bank);
+        }
+        const int n_st0 = ggml_graph_n_nodes(gf);
+        ggml_tensor * out_st = experts_sum(cur,
+            pick(ecs->stage, up_exps), pick(ecs->stage, gate_exps), pick(ecs->stage, gate_up_exps), pick(ecs->stage, down_exps),
+            pick(ecs->dev, up_exps_b), pick(ecs->dev, gate_exps_b), pick(ecs->dev, gate_up_exps_b), pick(ecs->dev, down_exps_b),
+            ids_st, ids_st, nullptr, weights, "ffn_moe_stage_", false, ecs->k > 0);
+        ggml_build_forward_expand(gf, out_st);
+        // the first staged product starts a split: the scheduler's split callback makes the device wait there for the layer's
+        // upload and queues the next layer's
+        for (int i = n_st0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                ggml_backend_sched_split_before(sched, t);
+                break;
+            }
+        }
+        res->ec_stage.push_back(il);
+        moe_out = out_bank ? ggml_add(ctx0, out_bank, out_st) : out_st;
     } else if (ecp != nullptr) {
         // the prompt's old path of a cached layer (docs/DECISIONS.md 75): the cached experts read from the banks, the others
         // by the op offload of the model's weights, whose ids are -1 for the cached ones (only the others are uploaded, no
@@ -2899,11 +2944,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 const llama_expert_cache_layer * llm_graph_context::build_moe_ecache_layer(int il, int64_t n_tokens, std::initializer_list<ggml_tensor *> ws,
-        bool prompt) const {
+        int mode) const {
     if (ecache == nullptr) {
         return nullptr;
     }
-    const llama_expert_cache_layer * ec = prompt ? ecache->prompt_layer(il, n_tokens) : ecache->graph_layer(il, n_tokens);
+    const llama_expert_cache_layer * ec = mode == 2 ? ecache->stage_layer(il, n_tokens) :
+        mode == 1 ? ecache->prompt_layer(il, n_tokens) : ecache->graph_layer(il, n_tokens);
     if (ec == nullptr) {
         return nullptr;
     }
@@ -2915,6 +2961,9 @@ const llama_expert_cache_layer * llm_graph_context::build_moe_ecache_layer(int i
         }
         if (ec->k > 0 && ec->bank.count(w) == 0) {
             why = "an expert weight without a device bank";
+        }
+        if (mode == 2 && ec->stage.count(w) == 0) {
+            why = "an expert weight without a staging view";
         }
         for (const auto & lora : *loras) {
             if (lora.first->get_weight(w) != nullptr) {

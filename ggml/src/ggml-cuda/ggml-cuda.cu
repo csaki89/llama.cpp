@@ -957,6 +957,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    for (cudaEvent_t e : op_timing.events) {
+        CUDA_CHECK(cudaEventDestroy(e));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -6193,6 +6196,19 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     return 0;
 }
 
+// dual-buffer fork, op timing: an event of the pool recorded on the current stream, its index
+static int ggml_cuda_op_timing_event(ggml_backend_cuda_context * ctx) {
+    auto & t = ctx->op_timing;
+    if (t.n_used == t.events.size()) {
+        cudaEvent_t e;
+        CUDA_CHECK(cudaEventCreate(&e));
+        t.events.push_back(e);
+    }
+    const int idx = (int) t.n_used++;
+    CUDA_CHECK(cudaEventRecord(t.events[idx], ctx->stream()));
+    return idx;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -6350,9 +6366,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                // op timing (measuring mode): an event before the op or the fused group, one after it
+                const int timing_ev0 = cuda_ctx->op_timing.on ? ggml_cuda_op_timing_event(cuda_ctx) : -1;
+
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (timing_ev0 >= 0) {
+                        cuda_ctx->op_timing.recs.push_back({ node, nodes_to_skip + 1, timing_ev0, ggml_cuda_op_timing_event(cuda_ctx) });
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -6380,6 +6402,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (timing_ev0 >= 0) {
+                    cuda_ctx->op_timing.recs.push_back({ node, 1, timing_ev0, ggml_cuda_op_timing_event(cuda_ctx) });
+                }
                 n_ops_eval++;
                 cuda_ctx->op_counts.ops++;
                 if (!use_cuda_graph) {
@@ -6496,6 +6521,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    // op timing: every op launched on its own between its events (a graph's instances stay as they are)
+    if (cuda_ctx->op_timing.on) {
+        use_cuda_graph             = false;
+        cuda_graph_update_required = false;
+    }
 
     if (use_cuda_graph) {
         cuda_graph_update_required ? cuda_ctx->counters.graph_capture++ : cuda_ctx->counters.graph_replay++;
@@ -8087,6 +8118,41 @@ static void ggml_backend_cuda_get_op_counts(ggml_backend_t backend, int64_t * ou
     out[2] = ctx->op_counts.graph_launches;
 }
 
+// dual-buffer fork: op timing (a measuring mode). on: the records are cleared and every op the context launches from now
+// on is timed (no CUDA graph); off: no more records (the ones made stay for _get)
+static void ggml_backend_cuda_op_timing_set(ggml_backend_t backend, bool on) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (on) {
+        ctx->op_timing.recs.clear();
+        ctx->op_timing.n_used = 0;
+    }
+    ctx->op_timing.on = on;
+}
+
+// the records since the last _set(true), in launch order: the op (the first node of a fused group), the nodes it covers,
+// its device time and the device's idle time before it since the end of the previous op (the host launching it, a wait
+// for an event); waits for the ops first. Returns the number of records
+static int ggml_backend_cuda_op_timing_get(ggml_backend_t backend,
+        void (*cb)(const struct ggml_tensor * node, int n_nodes, float ms, float gap_ms, void * ud), void * ud) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    auto & t = ctx->op_timing;
+    int prev_end = -1;
+    for (const auto & r : t.recs) {
+        CUDA_CHECK(cudaEventSynchronize(t.events[r.ev1]));
+        float ms = 0.0f, gap = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, t.events[r.ev0], t.events[r.ev1]));
+        if (prev_end >= 0) {
+            CUDA_CHECK(cudaEventElapsedTime(&gap, t.events[prev_end], t.events[r.ev0]));
+        }
+        prev_end = r.ev1;
+        if (cb) {
+            cb(r.node, r.n_nodes, ms, gap > 0.0f ? gap : 0.0f, ud);
+        }
+    }
+    return (int) t.recs.size();
+}
+
 // dual-buffer fork: the exchange memory of the host exchange (ggml_host_send, ggml_host_recv) for a device
 static void * ggml_backend_cuda_host_xchg_alloc(ggml_backend_dev_t dev, size_t size) {
     const ggml_backend_cuda_device_context * dctx = (const ggml_backend_cuda_device_context *) dev->context;
@@ -8149,6 +8215,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_state") == 0) {
         return (void *)ggml_backend_cuda_get_state;
+    }
+    if (strcmp(name, "ggml_backend_op_timing_set") == 0) {
+        return (void *)ggml_backend_cuda_op_timing_set;
+    }
+    if (strcmp(name, "ggml_backend_op_timing_get") == 0) {
+        return (void *)ggml_backend_cuda_op_timing_get;
     }
     if (strcmp(name, "ggml_backend_get_op_counts") == 0) {
         return (void *)ggml_backend_cuda_get_op_counts;

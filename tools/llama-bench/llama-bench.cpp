@@ -1290,6 +1290,22 @@ struct cmd_params_instance {
             mparams.tensor_buft_overrides = merged.data();
         }
 
+        // dual-buffer fork: the expert cache as the app places it (LLAMA_BENCH_EXPERT_CACHE=1, docs/DECISIONS.md 77): every
+        // expert of a MoE model in host memory with its original-format copy (dual buffer), the rest as given (-ngl); the
+        // cache takes the free device memory at the first batch (LLAMA_EXPERT_CACHE* as in the app)
+        static const bool ecache = getenv("LLAMA_BENCH_EXPERT_CACHE") && atoi(getenv("LLAMA_BENCH_EXPERT_CACHE")) != 0;
+        if (ecache) {
+            static std::vector<llama_model_tensor_buft_override> ec_ovr;
+            ec_ovr.clear();
+            for (const auto * o = mparams.tensor_buft_overrides; o && o->pattern; ++o) {
+                ec_ovr.push_back(*o);
+            }
+            ec_ovr.push_back(llm_ffn_exps_cpu_override());
+            ec_ovr.push_back({ nullptr, nullptr });
+            mparams.tensor_buft_overrides = ec_ovr.data();
+            mparams.dual_buffer           = true;
+        }
+
         return mparams;
     }
 

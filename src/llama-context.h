@@ -295,6 +295,8 @@ private:
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
     // the expert cache: a CPU side with no selection to compute is skipped (docs/DECISIONS.md 74)
     static bool sched_skip_cpu(ggml_cgraph * graph, void * user_data);
+    // the expert cache's prompt staging: a split's staged layers wait for their uploads, the next ones are queued (77)
+    static void sched_split_stage(ggml_backend_t backend, ggml_cgraph * graph, int split_id, void * user_data);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -628,6 +630,19 @@ private:
     size_t   gen_big_bytes    = 0;      // the device compute buffer of the large reservation
     void     ecache_compute_mode(uint32_t n_tokens);
     size_t   zones_device_compute_bytes() const;
+
+    // the prompt's staging area of the expert cache (docs/DECISIONS.md 77): allocated (its room taken from the cache) for a
+    // large batch that covers the experts, freed at the second small batch in a row (its room back to the cache)
+    int      stage_small_count = 0;
+    bool     stage_warned      = false;
+    void     ecache_stage_step(uint32_t n_tokens);
+
+    // op timing (measuring mode, LLAMA_OP_PROFILE=gen,prompt; docs/DECISIONS.md 77): the next generated token and the next
+    // large prompt batch of a request, each op timed on the device; logged per op type, name, split
+    bool     op_prof_gen = false, op_prof_prompt = false; // what is profiled
+    bool     op_prof_gen_next = false, op_prof_prompt_next = false;
+    int      op_prof_skip = 0;  // LLAMA_OP_PROFILE_SKIP: qualifying ubatches left out first (a benchmark's warmup)
+    void     op_profile_report(const char * what, uint32_t n_tokens, int64_t wall_us);
 
     // the budget never above the measured free device memory minus the margin (the compute pools and buffers, and memory the
     // runtime holds back, are not booked); up: also raised to it (after a shrink, when the memory is back); returns the measured free bytes

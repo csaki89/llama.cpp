@@ -1347,6 +1347,15 @@ struct ggml_backend_sched {
     std::unordered_set<const struct ggml_tensor *> * split_before;
     std::vector<struct ggml_backend_sched_overlap_time> * overlap_times;
 
+    // ggml_backend_sched_set_split_callback
+    ggml_backend_sched_split_callback callback_split;
+    void * callback_split_user_data;
+
+    // ggml_backend_sched_set_op_timing: the next op_timing_n graph computes, op by op
+    int op_timing_n;
+    std::vector<struct ggml_backend_sched_op_time>    * op_times;
+    std::vector<struct ggml_backend_sched_split_time> * split_times;
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -2339,6 +2348,85 @@ static bool ggml_backend_sched_reads_none(const struct ggml_backend_sched_split 
     return true;
 }
 
+// op timing (ggml_backend_sched_set_op_timing): a split computed with each op timed; on a backend that times its ops on the
+// device (CUDA/HIP) the device records, else every node computed alone and timed on the host
+struct ggml_backend_sched_op_timing_ctx {
+    std::vector<struct ggml_backend_sched_op_time> * out;
+    int split_id;
+    int backend_id;
+};
+
+static void ggml_backend_sched_op_time_cb(const struct ggml_tensor * node, int n_nodes, float ms, float gap_ms, void * ud) {
+    auto * c = (ggml_backend_sched_op_timing_ctx *) ud;
+    struct ggml_backend_sched_op_time r = {};
+    r.split_id   = c->split_id;
+    r.backend_id = c->backend_id;
+    r.op         = node ? (int) node->op : (int) GGML_OP_NONE;
+    r.n_nodes    = n_nodes;
+    r.ms         = ms;
+    r.gap_ms     = gap_ms;
+    r.on_device  = 1;
+    snprintf(r.name, sizeof(r.name), "%s", node ? node->name : "");
+    c->out->push_back(r);
+}
+
+static enum ggml_status ggml_backend_sched_compute_op_timed(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split,
+        int split_id, int64_t copy_us) {
+    ggml_backend_t backend = sched->backends[split->backend_id];
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * set = reg ? (void (*)(ggml_backend_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_op_timing_set") : nullptr;
+    auto * get = reg ? (int (*)(ggml_backend_t, void (*)(const struct ggml_tensor *, int, float, float, void *), void *))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_op_timing_get") : nullptr;
+
+    struct ggml_backend_sched_split_time st = {};
+    st.split_id   = split_id;
+    st.backend_id = split->backend_id;
+    st.n_nodes    = split->graph.n_nodes;
+    st.n_inputs   = split->n_inputs;
+    st.copy_ms    = copy_us / 1000.0f;
+    snprintf(st.first, sizeof(st.first), "%s", split->graph.n_nodes > 0 ? split->graph.nodes[0]->name : "");
+    const size_t first_rec = sched->op_times->size();
+
+    enum ggml_status ec = GGML_STATUS_SUCCESS;
+    const int64_t t0 = ggml_time_us();
+    if (set && get) {
+        set(backend, true);
+        ec = ggml_backend_graph_compute_async(backend, &split->graph);
+        ggml_backend_synchronize(backend);
+        st.wall_ms = (ggml_time_us() - t0) / 1000.0f;
+        set(backend, false);
+        ggml_backend_sched_op_timing_ctx c = { sched->op_times, split_id, split->backend_id };
+        get(backend, ggml_backend_sched_op_time_cb, &c);
+    } else {
+        for (int j = 0; j < split->graph.n_nodes && ec == GGML_STATUS_SUCCESS; j++) {
+            struct ggml_tensor * t = split->graph.nodes[j];
+            if (ggml_op_is_empty(t->op)) {
+                continue;
+            }
+            struct ggml_cgraph gv = ggml_graph_view(&split->graph, j, j + 1);
+            const int64_t n0 = ggml_time_us();
+            ec = ggml_backend_graph_compute_async(backend, &gv);
+            ggml_backend_synchronize(backend);
+            struct ggml_backend_sched_op_time r = {};
+            r.split_id   = split_id;
+            r.backend_id = split->backend_id;
+            r.op         = (int) t->op;
+            r.n_nodes    = 1;
+            r.ms         = (ggml_time_us() - n0) / 1000.0f;
+            r.on_device  = 0;
+            snprintf(r.name, sizeof(r.name), "%s", t->name);
+            sched->op_times->push_back(r);
+        }
+        st.wall_ms = (ggml_time_us() - t0) / 1000.0f;
+    }
+    for (size_t i = first_rec; i < sched->op_times->size(); i++) {
+        st.op_ms += (*sched->op_times)[i].ms;
+    }
+    sched->split_times->push_back(st);
+    return ec;
+}
+
 // GGML_SCHED_TIMING=N (test aid): every N graphs, the time per graph in the input copies, the compute calls and the
 // final wait, per backend
 static int ggml_sched_timing_every(void) {
@@ -2359,8 +2447,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     static int64_t t_copy[GGML_SCHED_MAX_BACKENDS], t_comp[GGML_SCHED_MAX_BACKENDS], t_wait[GGML_SCHED_MAX_BACKENDS];
     static int64_t n_graphs = 0, n_splits_acc = 0;
 
+    // ggml_backend_sched_set_op_timing: every split on its own, synchronously, each op timed (it takes the place of the
+    // profile, the overlap and the timed breakdown for that compute)
+    const bool op_timing = sched->op_timing_n > 0 && !sched->callback_eval;
+    if (op_timing) {
+        if (!sched->op_times) {
+            sched->op_times    = new std::vector<struct ggml_backend_sched_op_time>();
+            sched->split_times = new std::vector<struct ggml_backend_sched_split_time>();
+        }
+        sched->op_times->clear();
+        sched->split_times->clear();
+        sched->op_timing_n--;
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_synchronize(sched->backends[b]);
+        }
+    }
+
     // ggml_backend_sched_set_profile: every split timed synchronously, its weights checked
-    const bool profile = sched->profile_n > 0 && !sched->callback_eval;
+    const bool profile = sched->profile_n > 0 && !sched->callback_eval && !op_timing;
     struct split_prof { int id; int64_t copy_us, comp_us; size_t in_bytes; };
     std::vector<split_prof> prof;
     int64_t p_copy[GGML_SCHED_MAX_BACKENDS] = {0}, p_comp[GGML_SCHED_MAX_BACKENDS] = {0};
@@ -2378,12 +2482,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
 
     // ggml_backend_sched_set_overlap: not with the eval callback or the profile, they time or read every split on its own
-    const bool overlap = sched->overlap && !sched->callback_eval && !profile;
+    const bool overlap = sched->overlap && !sched->callback_eval && !profile && !op_timing;
     if (sched->overlap_times) {
         sched->overlap_times->clear();
     }
     // timed: also without the overlap (a graph with no pairs, the old placement)
-    const bool timed = sched->overlap_timed && !sched->callback_eval && !profile;
+    const bool timed = sched->overlap_timed && !sched->callback_eval && !profile && !op_timing;
     memset(&sched->breakdown, 0, sizeof(sched->breakdown));
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2409,6 +2513,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_copy_inputs_cpu(sched, split);
             const int64_t o1 = ggml_time_us();
             ot.copy_us = o1 - o0;
+            if (sched->callback_split) {
+                sched->callback_split(next_backend, &next->graph, split_id + 1, sched->callback_split_user_data);
+            }
             ggml_backend_sched_copy_inputs(sched, next);
             enum ggml_status ec = ggml_backend_graph_compute_async(next_backend, &next->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2492,14 +2599,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // the split callback first: what it queues (an upload the split reads) comes before the split's input copies
+        if (sched->callback_split) {
+            sched->callback_split(split_backend, &split->graph, split_id, sched->callback_split_user_data);
+        }
+
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        if (timed) {
+        if (timed || op_timing) {
             for (int b = 0; b < sched->n_backends; b++) {
                 ggml_backend_synchronize(sched->backends[b]);
             }
         }
-        const int64_t tb0 = timed ? ggml_time_us() : 0;
+        const int64_t tb0 = timed || op_timing ? ggml_time_us() : 0;
         const int64_t tc0 = timing ? ggml_time_us() : 0;
         const bool cpu_split = split_backend_id == sched->n_backends - 1;
         if (cpu_split && overlap) {
@@ -2515,10 +2627,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             ggml_backend_sched_copy_inputs(sched, split);
         }
-        if (timed) {
+        if (timed || op_timing) {
             ggml_backend_synchronize(split_backend);
         }
-        const int64_t tb1 = timed ? ggml_time_us() : 0;
+        const int64_t tb1 = timed || op_timing ? ggml_time_us() : 0;
         const bool skip = overlap && cpu_split && sched->callback_skip && !sched->callback_eval &&
             sched->callback_skip(&split->graph, sched->callback_skip_user_data);
 
@@ -2535,6 +2647,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         if (skip) {
             // nothing to compute: the callback made what the later splits read
+        } else if (op_timing) {
+            enum ggml_status ec = ggml_backend_sched_compute_op_timed(sched, split, split_id, tb1 - tb0);
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
         } else if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -2751,6 +2868,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     delete sched->weight_alt;
     delete sched->split_before;
     delete sched->overlap_times;
+    delete sched->op_times;
+    delete sched->split_times;
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
@@ -3007,6 +3126,33 @@ void ggml_backend_sched_set_skip_callback(ggml_backend_sched_t sched, ggml_backe
 void ggml_backend_sched_get_breakdown(ggml_backend_sched_t sched, struct ggml_backend_sched_breakdown * out) {
     GGML_ASSERT(sched && out);
     *out = sched->breakdown;
+}
+
+void ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_split           = callback;
+    sched->callback_split_user_data = user_data;
+}
+
+void ggml_backend_sched_set_op_timing(ggml_backend_sched_t sched, int n) {
+    GGML_ASSERT(sched);
+    sched->op_timing_n = n > 0 ? n : 0;
+}
+
+int ggml_backend_sched_get_op_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_op_time ** ops,
+        const struct ggml_backend_sched_split_time ** splits, int * n_splits) {
+    GGML_ASSERT(sched);
+    const bool have = sched->op_times != nullptr;
+    if (ops) {
+        *ops = have && !sched->op_times->empty() ? sched->op_times->data() : nullptr;
+    }
+    if (splits) {
+        *splits = have && !sched->split_times->empty() ? sched->split_times->data() : nullptr;
+    }
+    if (n_splits) {
+        *n_splits = have ? (int) sched->split_times->size() : 0;
+    }
+    return have ? (int) sched->op_times->size() : 0;
 }
 
 int ggml_backend_sched_get_overlap_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_overlap_time ** times) {

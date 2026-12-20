@@ -432,6 +432,40 @@ extern "C" {
     };
     GGML_API void                 ggml_backend_sched_get_breakdown(ggml_backend_sched_t sched, struct ggml_backend_sched_breakdown * out);
 
+    // called for each split before its inputs are copied and its compute is queued: the split's backend, graph and index (0
+    // for the first split of a graph compute). The caller may queue work on other streams and make the backend's stream
+    // wait for it (events) there, or wait for that work itself
+    typedef void (*ggml_backend_sched_split_callback)(ggml_backend_t backend, struct ggml_cgraph * split_graph, int split_id, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data);
+
+    // Op timing (a measuring mode): the next `n` graph computes run every split on its own, synchronously (no overlap), and
+    // time each op of it: on a backend that times its ops on the device (proc "ggml_backend_op_timing_set"/"_get", CUDA/HIP)
+    // the device time of each op and the device's idle time before it, on the others each node computed alone, its host
+    // wall time. get_op_times gives the records of the last timed compute. n = 0 stops it.
+    struct ggml_backend_sched_op_time {
+        int   split_id;
+        int   backend_id;
+        int   op;          // enum ggml_op of the (first) node
+        int   n_nodes;     // the nodes it covers (a fused group: more than one)
+        float ms;          // device time (or the host wall time of the node without device timing)
+        float gap_ms;      // the device idle before it, since the previous op of the split ended (device timing only)
+        int   on_device;   // 1: device timing, 0: host wall time
+        char  name[64];    // the node's name
+    };
+    struct ggml_backend_sched_split_time {
+        int   split_id;
+        int   backend_id;
+        int   n_nodes;
+        int   n_inputs;
+        float copy_ms;     // its input copies (synchronous)
+        float wall_ms;     // its compute, queued to done (synchronous)
+        float op_ms;       // the sum of its op records
+        char  first[64];   // the name of its first node
+    };
+    GGML_API void                 ggml_backend_sched_set_op_timing(ggml_backend_sched_t sched, int n);
+    GGML_API int                  ggml_backend_sched_get_op_times(ggml_backend_sched_t sched, const struct ggml_backend_sched_op_time ** ops,
+                                                                  const struct ggml_backend_sched_split_time ** splits, int * n_splits);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
