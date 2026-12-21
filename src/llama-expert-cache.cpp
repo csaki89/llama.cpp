@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <functional>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -677,6 +678,51 @@ struct llama_expert_cache::impl {
         swaps_pending = false;
     }
 
+    // the layers a whole-layer shrink (a prompt's room) dropped, with their slot count (0: none): a growth gives them back first
+    std::vector<int> dropped_k;
+
+    // the dropped layers back at their slot counts, the most used per byte first, within the target; false if there is none
+    // to restore (the growth then adds slots by value)
+    template <typename F>
+    bool restore_dropped(F lbytes, const std::vector<int> & cur, size_t target, std::vector<int> & nk) {
+        if (dropped_k.size() != layers.size()) {
+            dropped_k.assign(layers.size(), 0);
+        }
+        std::vector<std::pair<double, int>> by_value;
+        for (int il : cached_il) {
+            if (dropped_k[il] > 0 && cur[il] == 0) {
+                const layer & L = layers[il];
+                std::vector<double> c(L.c.begin(), L.c.end());
+                std::sort(c.begin(), c.end(), std::greater<double>());
+                double v = 0;
+                for (int i = 0; i < dropped_k[il] && i < (int) c.size(); ++i) {
+                    v += c[i];
+                }
+                by_value.emplace_back(-v / (double) std::max<size_t>(1, lbytes(il, dropped_k[il])), il);
+            } else {
+                dropped_k[il] = 0; // it changed since (a growth or a shrink by value gave it slots)
+            }
+        }
+        if (by_value.empty()) {
+            return false;
+        }
+        std::sort(by_value.begin(), by_value.end());
+        nk = cur;
+        size_t now = bytes();
+        bool any = false;
+        for (const auto & [v, il] : by_value) {
+            const size_t add = lbytes(il, dropped_k[il]);
+            if (now + add > target) {
+                continue;
+            }
+            now += add;
+            nk[il] = dropped_k[il];
+            dropped_k[il] = 0;
+            any = true;
+        }
+        return any;
+    }
+
     size_t resize(size_t target, const char * why, bool whole = false) {
         if (released || cached_il.empty()) {
             return 0;
@@ -710,6 +756,9 @@ struct llama_expert_cache::impl {
         }
         auto lbytes = [&](int il, int k) { return layers[il].ok ? layer_bank_bytes(layers[il], k) : (size_t) 0; };
         const bool grow = target >= bytes();
+        if (dropped_k.size() != layers.size()) {
+            dropped_k.assign(layers.size(), 0);
+        }
         // a layer that shrinks gives a sixteenth of its experts at least (1..8): fewer layers reallocated
         const int min_drop = std::max(1, std::min(EC_MIN_DROP, layers[cached_il[0]].n_expert/16));
         std::vector<int> nk;
@@ -735,7 +784,10 @@ struct llama_expert_cache::impl {
                 }
                 now -= std::min(now, lbytes(il, cur[il]));
                 nk[il] = 0;
+                dropped_k[il] = cur[il]; // restored first by the next growth (docs/DECISIONS.md 81)
             }
+        } else if (grow && restore_dropped(lbytes, cur, target, nk)) {
+            // the layers a prompt dropped whole come back as they were, the others are not touched (no reallocation, no copy)
         } else {
             nk = llama_ec::adjust(vals, eb, lbytes, cur, target, grow ? 1 : min_drop);
         }
@@ -837,9 +889,11 @@ struct llama_expert_cache::impl {
             }
         }
 
-        // fill: device copies of the kept cached ones, uploads of the rest
+        // fill: device copies of the kept cached ones, uploads of the rest; queued on the device's stream, one wait for the
+        // layer (docs/DECISIONS.md 81: a wait per expert made a resize of a few GB take most of a second)
         std::vector<int> nslot_expert(k, -1);
         std::vector<int> nexpert_slot(L.n_expert, -1);
+        bool queued = false;
         for (int s = 0; s < k; ++s) {
             const int e = keep[s];
             nslot_expert[s] = e;
@@ -850,13 +904,17 @@ struct llama_expert_cache::impl {
                     // one expert as a 1-slot view of each bank
                     ggml_tensor tv_src = ec_slots_view(L.bank[i], L.expert_slot[e], 1);
                     ggml_tensor tv_dst = ec_slots_view(nbank[i], s, 1);
-                    ggml_backend_tensor_copy(&tv_src, &tv_dst);
+                    ggml_backend_tensor_copy_async(dev_backend, dev_backend, &tv_src, &tv_dst);
                     copied += eb;
                 } else {
-                    ggml_backend_tensor_set(nbank[i], (const uint8_t *) L.src[i]->data + e*eb, s*eb, eb);
+                    ggml_backend_tensor_set_async(dev_backend, nbank[i], (const uint8_t *) L.src[i]->data + e*eb, s*eb, eb);
                     uploaded += eb;
                 }
+                queued = true;
             }
+        }
+        if (queued) {
+            ggml_backend_synchronize(dev_backend); // the old banks are freed below
         }
         L.bank = nbank;
         L.bbuf = std::move(nbuf);

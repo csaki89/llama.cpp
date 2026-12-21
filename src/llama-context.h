@@ -686,6 +686,8 @@ private:
     uint32_t ub_split() const { return ub_cur > 0 ? ub_cur : cparams.n_ubatch; }
     bool     ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt, std::string * op = nullptr);
     void     ecache_prompt_ubatch(uint32_t n_tokens);
+    uint32_t memory_ubatch_max() const;
+    size_t   ec_prompt_cache0 = 0; // the expert cache's bytes + 1 at the start of the prompt (0: none yet; the take limit) // the largest ubatch the memory takes (a SWA K/V: its size less the window)
 
     // op timing (measuring mode, LLAMA_OP_PROFILE=gen,prompt; docs/DECISIONS.md 77): the next generated token and the next
     // large prompt batch of a request, each op timed on the device; logged per op type, name, split

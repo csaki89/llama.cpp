@@ -752,11 +752,25 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        // the expert cache's prompt ubatch (docs/DECISIONS.md 81): a SWA K/V holds n_swa + an ubatch's tokens, sized at the
+        // creation for n_ubatch; with the cache a prompt's ubatch grows (common raised n_batch for it), so the SWA part is made
+        // for up to LLAMA_EXPERT_CACHE_PROMPT_SWA tokens (4096; 0: n_ubatch); the prompt's ubatch stays within it
+        llama_cparams cparams_m = cparams;
+        if (hparams.is_swa_any() && hparams.n_expert > 0 && llama_expert_cache_params::enabled() && cparams.n_batch > cparams.n_ubatch) {
+            const char * env = getenv("LLAMA_EXPERT_CACHE_PROMPT_SWA");
+            const uint32_t want = env ? (uint32_t) std::max(0, atoi(env)) : 4096;
+            cparams_m.n_ubatch = std::max(cparams.n_ubatch, std::min(cparams.n_batch, want));
+            if (cparams_m.n_ubatch > cparams.n_ubatch) {
+                LLAMA_LOG_INFO("%s: expert cache: the SWA K/V made for a prompt ubatch of up to %u tokens (n_ubatch %u)\n", __func__,
+                    cparams_m.n_ubatch, cparams.n_ubatch);
+            }
+        }
+
         // dynamic KV (DESIGN-3zone.md 6.2): start with n_ctx_init cells, grow up to n_ctx_seq
         const uint32_t n_init = GGML_PAD(params.n_ctx_init, 256);
         const bool     dyn    = params.n_ctx_init > 0 && n_init < cparams.n_ctx_seq && !model.no_alloc();
         if (dyn) {
-            llama_cparams cparams_mem = cparams;
+            llama_cparams cparams_mem = cparams_m;
             cparams_mem.n_ctx_seq = n_init;
             memory.reset(model.create_memory(params_mem, cparams_mem));
             const auto parts = zones_parts(memory.get());
@@ -790,13 +804,13 @@ llama_context::llama_context(
                     why ? why : "this memory (a transposed V cache, or K/V shared with another cache)", cparams.n_ctx_seq);
                 const size_t dev_init = zones_dev_bytes(memory.get());
                 memory.reset();
-                memory.reset(model.create_memory(params_mem, cparams));
+                memory.reset(model.create_memory(params_mem, cparams_m));
                 // the zones placed the flex band for the initial size: the K/V above it takes flex layers off
                 const size_t dev_full = zones_dev_bytes(memory.get());
                 zones_static(dev_full > dev_init ? dev_full - dev_init : 0);
             }
         } else {
-            memory.reset(model.create_memory(params_mem, cparams));
+            memory.reset(model.create_memory(params_mem, cparams_m));
         }
     }
 
@@ -1487,6 +1501,9 @@ void llama_context::ecache_stage_step(uint32_t n_tokens) {
     const int64_t n_ub = std::min<int64_t>(n_tokens, cparams.n_ubatch);
     if (ecache->stage_wanted(n_ub)) {
         stage_small_count = 0;
+        if (ec_prompt_cache0 == 0) {
+            ec_prompt_cache0 = ecache->bytes() + 1; // the cache at the prompt's start (the take limit, docs/DECISIONS.md 81)
+        }
         if (ecache->stage_bytes() > 0) {
             return;
         }
@@ -1645,12 +1662,15 @@ void llama_context::rt_set(size_t bound, const std::string & op) {
     zones_internal_booked();
 }
 
+// the arena booked and not reserved yet (docs/DECISIONS.md 81): only that is not free in a measurement. The fixed part (the
+// BLAS handles, the runtime) is memory the runtime holds already, which the measurement sees: counted again it made a budget
+// below zero out of nothing (without the expert cache every batch was refused)
 int64_t llama_context::rt_pending() const {
     ggml_backend_dev_t dev = zones_dev();
     if (!rt_has_pool(dev)) {
         return 0;
     }
-    return std::max<int64_t>(0, (int64_t) rt_est - (int64_t) rt_pool_now(dev));
+    return std::max<int64_t>(0, (int64_t) rt_arena - (int64_t) rt_arena_now);
 }
 
 int64_t llama_context::comp_pending() const {
@@ -1943,6 +1963,23 @@ bool llama_context::ub_plan(uint32_t ub) {
     return true;
 }
 
+// the largest ubatch the memory takes (docs/DECISIONS.md 81): a SWA K/V holds the window and the ubatch's tokens; no limit for
+// the others (UINT32_MAX)
+uint32_t llama_context::memory_ubatch_max() const {
+    const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
+    if (!iswa) {
+        if (const auto * h = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+            iswa = h->get_mem_attn();
+        }
+    }
+    if (!iswa || !iswa->get_swa()) {
+        return UINT32_MAX;
+    }
+    const uint32_t size = iswa->get_swa()->get_size();
+    const uint32_t win  = model.hparams.n_swa*(cparams.kv_unified ? cparams.n_seq_max : 1);
+    return size > win ? size - win : 0;
+}
+
 // a prompt batch (docs/DECISIONS.md 78, 80): the ubatch its compute buffer is reserved for. The whole batch in one ubatch (with
 // the expert cache, each uncached expert is then uploaded once for the prompt) if its compute buffer and runtime temporaries
 // fit the device with the cache shrunk for them (whole layers, they come back in generation), else the largest that fits
@@ -1961,6 +1998,8 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
     if (cap_env > 0) {
         cap = std::min(cap, std::max(cap_env, cparams.n_ubatch));
     }
+    // what the memory takes in one ubatch (a SWA K/V: its size less the window; docs/DECISIONS.md 81)
+    cap = std::max(std::min(cap, memory_ubatch_max()), cparams.n_ubatch);
     const uint32_t base = std::min(cparams.n_ubatch, cap);
     const uint32_t cur  = ub_split();
     const uint32_t want = std::max(base, std::min<uint32_t>(cap, GGML_PAD(std::min(n_tokens, cap), 256)));
@@ -1969,8 +2008,17 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
         return;
     }
     std::string why;
-    // what the prompt can have: the free budget, the cache, and what the compute buffer and the temporaries hold now
-    const int64_t cache  = (int64_t) ecache->bytes();
+    // what the prompt can have: the free budget, the part of the cache a prompt may take (LLAMA_EXPERT_CACHE_PROMPT_TAKE, a
+    // percentage of the cache at the prompt's start, 25; docs/DECISIONS.md 81: the warm experts stay for the answer, and
+    // what comes back after it is little), and what the compute buffer and the temporaries hold now
+    if (ec_prompt_cache0 == 0) {
+        ec_prompt_cache0 = ecache->bytes() + 1;
+    }
+    const char * take_env = getenv("LLAMA_EXPERT_CACHE_PROMPT_TAKE");
+    const int64_t take_pct = take_env ? std::max(0, std::min(100, atoi(take_env))) : 25;
+    const int64_t cache0   = (int64_t) ec_prompt_cache0 - 1;
+    const int64_t taken    = std::max<int64_t>(0, cache0 - (int64_t) ecache->bytes());
+    const int64_t cache    = std::min<int64_t>((int64_t) ecache->bytes(), std::max<int64_t>(0, cache0*take_pct/100 - taken));
     const int64_t rt_now = rt_has_pool(dev) ? (int64_t) std::max(rt_pool_now(dev), rt_est) : 0;
     int64_t avail = 0;
     if (zones_headroom_set) {
@@ -1994,8 +2042,8 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
                 break;
             }
             if (why.empty()) {
-                why = format("; no room for %u: %.0f MiB needed, %.0f MiB with the expert cache given up", want, need / 1048576.0,
-                    avail / 1048576.0);
+                why = format("; no room for %u: %.0f MiB needed, %.0f MiB with %.0f MiB of the expert cache (a prompt takes up to "
+                    "%d%% of it)", want, need / 1048576.0, avail / 1048576.0, cache / 1048576.0, (int) take_pct);
             }
             const uint32_t next = std::max(GGML_PAD(n/2, 256), cur);
             if (next >= n) {
@@ -4171,6 +4219,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // batch boundary: the zone rule and the debug moves run before this batch is queued (and accounted in the perf stats);
     // first the compute buffer of the expert cache's generation (a large batch books the large one: the zone step makes room)
     ecache_prompt = ecache && (int64_t) n_tokens_all > llama_expert_cache::max_batch();
+    if (ecache && !ecache_prompt) {
+        ec_prompt_cache0 = 0; // a prompt's take from the cache counts again from the next prompt (docs/DECISIONS.md 81)
+    }
     ecache_compute_mode(n_tokens_all);
     ecache_stage_step(n_tokens_all);
     zones_step(n_tokens_all);

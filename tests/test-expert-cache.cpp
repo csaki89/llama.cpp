@@ -928,6 +928,39 @@ static void test_prompt_ubatch(const std::string & path) {
         set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", nullptr);
         set_env("LLAMA_RT_RESERVE_MIB", nullptr);
     }
+    // the fixed part of the temporaries (the BLAS handles, the runtime) is memory a measurement sees once it exists: it is not
+    // booked as pending again (docs/DECISIONS.md 81). Without the expert cache, a fixed part far above the budget: the batch
+    // runs (it was refused: the budget below zero by the fixed part alone)
+    {
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", "1");
+        set_env("LLAMA_RT_RESERVE_MIB", "256");
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "64");
+        std::vector<float> got;
+        log_text.clear();
+        const bool ran = run_ubatch(path, got);
+        printf("no cache, fixed part 256 MiB, budget 64 MiB: %s\n", ran ? "ran" : "not run");
+        CHECK(ran && log_text.find("the batch is not run") == std::string::npos, "no cache: the batches run with the fixed part booked");
+        if (ran) {
+            const double d = max_diff(ref, got);
+            CHECK(d <= tol, "no cache: the logits differ by %.3g > %.3g", d, tol);
+        }
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+        set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", nullptr);
+        set_env("LLAMA_RT_RESERVE_MIB", nullptr);
+    }
+    // a prompt takes at most LLAMA_EXPERT_CACHE_PROMPT_TAKE percent of the cache for its ubatch (docs/DECISIONS.md 81): with 0
+    // the ubatch plan counts none of it
+    {
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_TAKE", "0");
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "3");
+        std::vector<float> got;
+        log_text.clear();
+        CHECK(run_ubatch(path, got), "take 0: the run");
+        CHECK(log_text.find("MiB of the expert cache (a prompt takes up to 0% of it)") != std::string::npos,
+            "take 0: the plan's line names the limit");
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_TAKE", nullptr);
+    }
     set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
 }
