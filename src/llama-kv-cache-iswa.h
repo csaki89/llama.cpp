@@ -78,6 +78,13 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // the SWA part holds the window and an ubatch (docs/DECISIONS.md 82): it grows for a larger ubatch and goes back
+    size_t   ubatch_held() const override;
+    size_t   ubatch_need(uint32_t n_tokens) const override;
+    bool     ubatch_grow(uint32_t n_tokens) override;
+    size_t   ubatch_trim(uint32_t n_tokens) override;
+    uint32_t ubatch_cap() const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -95,6 +102,14 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+
+    // the SWA part's cells beside the ubatch (the window of each stream's sequences); the size it was made with; whether it
+    // can change (not a full-size SWA, not shared with another context)
+    uint32_t swa_window = 0;
+    uint32_t swa_made   = 0;
+    bool     swa_grows  = false;
+
+    uint32_t swa_size_for(uint32_t n_tokens) const;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

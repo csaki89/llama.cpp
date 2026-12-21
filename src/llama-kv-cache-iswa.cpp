@@ -103,6 +103,82 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+
+    // the SWA part holds the window and one ubatch (docs/DECISIONS.md 82): made for n_ubatch, it grows for a larger ubatch
+    // when the context books it, and goes back; not a full-size SWA, nor one shared with another context (its size is theirs)
+    swa_window = hparams.n_swa*(unified ? n_seq_max : 1);
+    swa_made   = size_swa;
+    swa_grows  = !swa_full && !mem_other && !no_alloc && size_swa < size_base;
+}
+
+uint32_t llama_kv_cache_iswa::swa_size_for(uint32_t n_tokens) const {
+    // as made: the window and the ubatch, padded to 256, at most the base cache's size (its largest, a dynamic base grows)
+    const uint32_t base_max = kv_base->is_dynamic() ? kv_base->dyn_max_size() : kv_base->get_size();
+    const uint64_t want     = (uint64_t) swa_window + n_tokens;
+    return std::max(swa_made, (uint32_t) GGML_PAD(std::min<uint64_t>(base_max, want), 256));
+}
+
+size_t llama_kv_cache_iswa::ubatch_held() const {
+    const uint32_t size = kv_swa->get_size();
+    return size > swa_window ? (size_t) (size - swa_window)*kv_swa->cell_bytes(true) : 0;
+}
+
+uint32_t llama_kv_cache_iswa::ubatch_cap() const {
+    const uint32_t size = kv_swa->get_size();
+    return size > swa_window ? size - swa_window : 0;
+}
+
+size_t llama_kv_cache_iswa::ubatch_need(uint32_t n_tokens) const {
+    if (n_tokens <= ubatch_cap()) {
+        return 0;
+    }
+    if (!swa_grows) {
+        return SIZE_MAX;
+    }
+    const uint32_t n = swa_size_for(n_tokens);
+    if (n < (uint64_t) swa_window + n_tokens) {
+        return SIZE_MAX; // beyond the base cache's size
+    }
+    return (size_t) (n - kv_swa->get_size())*kv_swa->cell_bytes(true) + kv_swa->resize_peak(n);
+}
+
+bool llama_kv_cache_iswa::ubatch_grow(uint32_t n_tokens) {
+    if (n_tokens <= ubatch_cap()) {
+        return true;
+    }
+    if (!swa_grows) {
+        return false;
+    }
+    const uint32_t from = kv_swa->get_size();
+    const uint32_t n    = swa_size_for(n_tokens);
+    if (n < (uint64_t) swa_window + n_tokens || !kv_swa->resize(n)) {
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: the SWA K/V %u -> %u cells for an ubatch of %u tokens (%.1f MiB more on the device)\n", __func__, from, n,
+        n_tokens, (double) (n - from)*kv_swa->cell_bytes(true) / 1048576.0);
+    return true;
+}
+
+size_t llama_kv_cache_iswa::ubatch_trim(uint32_t n_tokens) {
+    const uint32_t from = kv_swa->get_size();
+    const uint32_t n    = swa_size_for(n_tokens);
+    if (!swa_grows || n >= from) {
+        return 0;
+    }
+    // the cells the window masks for good would be written over anyway: those older than what the made size keeps beside the
+    // window are emptied, so that the next tokens go to the first free cells (find_slot starts from 0 when few are used) and
+    // the window moves below n; then the cells in use must fit below n
+    kv_swa->prune_masked(swa_made > swa_window ? swa_made - swa_window : 0);
+    if (kv_swa->used_cells() > n) {
+        return 0;
+    }
+    const size_t per_cell = kv_swa->cell_bytes(true);
+    if (!kv_swa->resize(n)) {
+        return 0;
+    }
+    LLAMA_LOG_INFO("%s: the SWA K/V %u -> %u cells, back to an ubatch of %u tokens (%.1f MiB freed on the device)\n", __func__, from,
+        n, n_tokens, (double) (from - n)*per_cell / 1048576.0);
+    return (size_t) (from - n)*per_cell;
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

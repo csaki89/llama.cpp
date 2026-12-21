@@ -295,6 +295,12 @@ public:
     // device bytes that a resize to n needs on top of the new size for a moment (the copy path holds the old and the new layer)
     size_t resize_peak(uint32_t n) const;
 
+    // a SWA cache (docs/DECISIONS.md 82): the cells the window masks for good (find_slot would write over them) and older than
+    // the last `keep` positions of their sequence are emptied; the next tokens then go to the first free cells and a shrink
+    // keeps every cell in use. The `keep` newest stay as find_slot leaves them in a ring of the made size (a rewind of the
+    // server within them needs no new prompt); the number emptied
+    uint32_t prune_masked(uint32_t keep);
+
     // called before a state load grows the cache, with the cells to add after the used ones: the owner's zone rule makes room
     // (flex layers off) and grows; a remaining shortfall is grown by the load itself
     void set_grow_hook(std::function<void(uint32_t n_tokens)> fn) { grow_hook = std::move(fn); }

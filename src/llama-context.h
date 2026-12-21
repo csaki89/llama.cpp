@@ -686,8 +686,22 @@ private:
     uint32_t ub_split() const { return ub_cur > 0 ? ub_cur : cparams.n_ubatch; }
     bool     ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt, std::string * op = nullptr);
     void     ecache_prompt_ubatch(uint32_t n_tokens);
-    uint32_t memory_ubatch_max() const;
-    size_t   ec_prompt_cache0 = 0; // the expert cache's bytes + 1 at the start of the prompt (0: none yet; the take limit) // the largest ubatch the memory takes (a SWA K/V: its size less the window)
+    // every device allocation whose size follows the ubatch, under one rule (docs/DECISIONS.md 82): what an ubatch of n tokens
+    // needs of each (the compute buffer and the temporaries measured, the memory's ubatch part, the staging area) and what
+    // each holds now; the plan and the admission book them from the same budget
+    struct ub_cost {
+        size_t comp  = 0; // the compute buffer on the zones' device
+        size_t rt    = 0; // the temporaries' bound (the largest op)
+        size_t arena = 0; // the arena booked for that bound, with the fixed part (0: no device pool)
+        size_t mem   = 0; // the memory's ubatch part: bytes to add
+        size_t stage = 0; // the prompt's staging area: bytes to add
+        size_t need() const { return comp + arena + mem + stage; }
+    };
+    bool     ub_cost_of(uint32_t n_tokens, ub_cost & c, std::string * op = nullptr);
+    int64_t  ub_held() const;     // what they hold now (the compute buffer, the temporaries, the staging area)
+    bool     ub_mem_grow(uint32_t n_tokens); // the memory's ubatch part grown for n_tokens, booked first (the room made)
+    void     ub_mem_trim();       // back to n_ubatch when the generation runs, as far as the cells in use allow
+    size_t   ub_mem_grown = 0;    // the memory's ubatch part grew since it was made
 
     // op timing (measuring mode, LLAMA_OP_PROFILE=gen,prompt; docs/DECISIONS.md 77): the next generated token and the next
     // large prompt batch of a request, each op timed on the device; logged per op type, name, split

@@ -3501,6 +3501,30 @@ size_t llama_kv_cache::resize_peak(uint32_t n) const {
     return res;
 }
 
+uint32_t llama_kv_cache::prune_masked(uint32_t keep) {
+    if (n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
+        return 0;
+    }
+    uint32_t n = 0;
+    for (auto & cells : v_cells) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            // the condition find_slot writes over a cell with (one sequence, masked by the window from its last position on),
+            // and older than the newest `keep` positions
+            if (cells.is_empty(i) || cells.seq_count(i) != 1) {
+                continue;
+            }
+            const llama_seq_id s    = cells.seq_get(i);
+            const llama_pos    p    = cells.pos_get(i);
+            const llama_pos    next = cells.seq_pos_max(s) + 1;
+            if (llama_hparams::is_masked_swa(n_swa, swa_type, p, next) && (int64_t) next - p > (int64_t) n_swa + keep) {
+                cells.rm(i);
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
 uint32_t llama_kv_cache::dyn_round(uint32_t n) const {
     if (dyn_chunk == 0) {
         return n;

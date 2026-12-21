@@ -4,6 +4,8 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <algorithm>
+
 //
 // llama_memory_hybrid
 //
@@ -281,4 +283,27 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
 
 const llama_memory_recurrent_context * llama_memory_hybrid_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
+}
+
+// the ubatch part (docs/DECISIONS.md 82): the same rule for each part, the sum; a part without one adds nothing
+size_t llama_memory_hybrid::ubatch_held() const {
+    return mem_attn->ubatch_held() + mem_recr->ubatch_held();
+}
+
+size_t llama_memory_hybrid::ubatch_need(uint32_t n_tokens) const {
+    const size_t a = mem_attn->ubatch_need(n_tokens);
+    const size_t r = mem_recr->ubatch_need(n_tokens);
+    return a == SIZE_MAX || r == SIZE_MAX ? SIZE_MAX : a + r;
+}
+
+bool llama_memory_hybrid::ubatch_grow(uint32_t n_tokens) {
+    return mem_attn->ubatch_grow(n_tokens) && mem_recr->ubatch_grow(n_tokens);
+}
+
+size_t llama_memory_hybrid::ubatch_trim(uint32_t n_tokens) {
+    return mem_attn->ubatch_trim(n_tokens) + mem_recr->ubatch_trim(n_tokens);
+}
+
+uint32_t llama_memory_hybrid::ubatch_cap() const {
+    return std::min(mem_attn->ubatch_cap(), mem_recr->ubatch_cap());
 }

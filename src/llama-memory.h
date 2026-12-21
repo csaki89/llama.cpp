@@ -181,6 +181,24 @@ struct llama_memory_i {
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //
+    // the part whose size follows the ubatch (dual-buffer fork, docs/DECISIONS.md 82): a memory that holds an ubatch's tokens
+    // beside what it keeps (a SWA K/V: the window and the ubatch) says so here, the context books it with the ubatch's other
+    // device allocations under one rule. A memory without such a part (a K/V of the whole context, a recurrent state of
+    // n_seq_max cells) keeps the defaults: nothing held, nothing to add
+    //
+
+    // device bytes the part holds now
+    virtual size_t ubatch_held() const { return 0; }
+    // device bytes to add (the transient peak of the growth with them) for an ubatch of n_tokens; SIZE_MAX: it cannot take one
+    virtual size_t ubatch_need(uint32_t n_tokens) const { (void) n_tokens; return 0; }
+    // grow to take an ubatch of n_tokens (the caller booked ubatch_need); false: not grown
+    virtual bool ubatch_grow(uint32_t n_tokens) { (void) n_tokens; return true; }
+    // back to the size for an ubatch of n_tokens as far as the cells in use allow; the device bytes freed
+    virtual size_t ubatch_trim(uint32_t n_tokens) { (void) n_tokens; return 0; }
+    // the tokens the part takes in one ubatch now (UINT32_MAX: no limit)
+    virtual uint32_t ubatch_cap() const { return UINT32_MAX; }
+
+    //
     // state write/read
     //
 

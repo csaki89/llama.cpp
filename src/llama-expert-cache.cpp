@@ -635,6 +635,14 @@ struct llama_expert_cache::impl {
         return res;
     }
 
+    size_t all_bytes() const {
+        size_t res = 0;
+        for (int il : cached_il) {
+            res += layer_bank_bytes(layers[il], layers[il].n_expert);
+        }
+        return res;
+    }
+
     // every expert of every cached layer, or the limit (LLAMA_EXPERT_CACHE_MAX_MIB) if lower
     size_t max_bytes() const {
         size_t res = 0;
@@ -1809,6 +1817,7 @@ void llama_expert_cache::stream_wait() {
 uint64_t llama_expert_cache::generation() const { return pimpl->gen; }
 size_t llama_expert_cache::bytes() const { return pimpl->bytes(); }
 size_t llama_expert_cache::max_bytes() const { return pimpl->max_bytes(); }
+size_t llama_expert_cache::all_bytes() const { return pimpl->all_bytes(); }
 
 size_t llama_expert_cache::table_bytes() const {
     return pimpl->tbuf ? ggml_backend_buffer_get_size(pimpl->tbuf.get()) : 0;

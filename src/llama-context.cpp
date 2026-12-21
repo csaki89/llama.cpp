@@ -752,19 +752,9 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        // the expert cache's prompt ubatch (docs/DECISIONS.md 81): a SWA K/V holds n_swa + an ubatch's tokens, sized at the
-        // creation for n_ubatch; with the cache a prompt's ubatch grows (common raised n_batch for it), so the SWA part is made
-        // for up to LLAMA_EXPERT_CACHE_PROMPT_SWA tokens (4096; 0: n_ubatch); the prompt's ubatch stays within it
-        llama_cparams cparams_m = cparams;
-        if (hparams.is_swa_any() && hparams.n_expert > 0 && llama_expert_cache_params::enabled() && cparams.n_batch > cparams.n_ubatch) {
-            const char * env = getenv("LLAMA_EXPERT_CACHE_PROMPT_SWA");
-            const uint32_t want = env ? (uint32_t) std::max(0, atoi(env)) : 4096;
-            cparams_m.n_ubatch = std::max(cparams.n_ubatch, std::min(cparams.n_batch, want));
-            if (cparams_m.n_ubatch > cparams.n_ubatch) {
-                LLAMA_LOG_INFO("%s: expert cache: the SWA K/V made for a prompt ubatch of up to %u tokens (n_ubatch %u)\n", __func__,
-                    cparams_m.n_ubatch, cparams.n_ubatch);
-            }
-        }
+        // the memory is made for n_ubatch; a part of it whose size follows the ubatch (a SWA K/V) grows for a larger prompt
+        // ubatch when the zones book it, with the ubatch's other allocations (docs/DECISIONS.md 82)
+        const llama_cparams & cparams_m = cparams;
 
         // dynamic KV (DESIGN-3zone.md 6.2): start with n_ctx_init cells, grow up to n_ctx_seq
         const uint32_t n_init = GGML_PAD(params.n_ctx_init, 256);
@@ -1497,13 +1487,11 @@ void llama_context::ecache_stage_step(uint32_t n_tokens) {
     if (!ecache || ecache->released() || parked || model.no_alloc() || cparams.training) {
         return;
     }
-    // the first ubatch of the batch decides (a prompt's batches are full ubatches but its last)
-    const int64_t n_ub = std::min<int64_t>(n_tokens, cparams.n_ubatch);
+    // the first ubatch of the batch decides (a prompt's batches are full ubatches but its last), at the ubatch planned last;
+    // the prompt's plan then counts the area with the ubatch's other allocations (docs/DECISIONS.md 82)
+    const int64_t n_ub = std::min<int64_t>(n_tokens, ub_split());
     if (ecache->stage_wanted(n_ub)) {
         stage_small_count = 0;
-        if (ec_prompt_cache0 == 0) {
-            ec_prompt_cache0 = ecache->bytes() + 1; // the cache at the prompt's start (the take limit, docs/DECISIONS.md 81)
-        }
         if (ecache->stage_bytes() > 0) {
             return;
         }
@@ -1767,8 +1755,9 @@ std::string llama_context::zones_admit_items(uint32_t n_tokens) const {
         s += format(", the runtime temporaries %.0f MiB (an arena of %.0f MiB reserved before the batch for the largest op, %s; "
             "%.0f MiB fixed)", rt_est / 1048576.0, rt_arena_now / 1048576.0, rt_op.empty() ? "-" : rt_op.c_str(), rt_fixed() / 1048576.0);
     }
-    s += format(", the staging area %.0f MiB, the expert cache %.0f MiB", ecache ? ecache->stage_bytes() / 1048576.0 : 0.0,
-        ecache ? ecache->bytes() / 1048576.0 : 0.0);
+    s += format(", the staging area %.0f MiB, the memory's ubatch part %.1f MiB (up to %u tokens), the expert cache %.0f MiB",
+        ecache ? ecache->stage_bytes() / 1048576.0 : 0.0, memory ? memory->ubatch_held() / 1048576.0 : 0.0,
+        memory ? std::min(memory->ubatch_cap(), cparams.n_ctx) : 0u, ecache ? ecache->bytes() / 1048576.0 : 0.0);
     return s;
 }
 
@@ -1940,8 +1929,13 @@ bool llama_context::ub_measure(uint32_t n_tokens, size_t & comp, size_t & rt, st
     return true;
 }
 
-// the ubatch planned (docs/DECISIONS.md 80): its compute buffer and its temporaries measured and booked, reserved at the admission
+// the ubatch planned (docs/DECISIONS.md 80, 82): the memory's ubatch part grown for it first (booked, then made: the compute
+// buffer reads the memory as it will be), then its compute buffer and its temporaries measured and booked, reserved at the
+// admission
 bool llama_context::ub_plan(uint32_t ub) {
+    if (!ub_mem_grow(ub)) {
+        return false;
+    }
     size_t c = 0, r = 0;
     std::string op;
     if (!ub_measure(ub, c, r, &op)) {
@@ -1963,28 +1957,125 @@ bool llama_context::ub_plan(uint32_t ub) {
     return true;
 }
 
-// the largest ubatch the memory takes (docs/DECISIONS.md 81): a SWA K/V holds the window and the ubatch's tokens; no limit for
-// the others (UINT32_MAX)
-uint32_t llama_context::memory_ubatch_max() const {
-    const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
-    if (!iswa) {
-        if (const auto * h = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
-            iswa = h->get_mem_attn();
-        }
+// what an ubatch of n tokens needs of every device allocation whose size follows the ubatch (docs/DECISIONS.md 82): the
+// compute buffer and the temporaries' bound measured on its graph (the arena booked for it as rt_set does, with the fixed
+// part), the memory's ubatch part (what each part says it adds: a SWA K/V its window and the ubatch, the others nothing),
+// the prompt's staging area if an ubatch this large uses it. One rule for all: no part is capped on its own
+bool llama_context::ub_cost_of(uint32_t n_tokens, ub_cost & c, std::string * op) {
+    ggml_backend_dev_t dev = zones_dev();
+    c = ub_cost();
+    if (!memory) {
+        return false;
     }
-    if (!iswa || !iswa->get_swa()) {
-        return UINT32_MAX;
+    c.mem = memory->ubatch_need(n_tokens);
+    if (c.mem == SIZE_MAX) {
+        return false; // the memory cannot take an ubatch this large (a part made at the load that does not grow)
     }
-    const uint32_t size = iswa->get_swa()->get_size();
-    const uint32_t win  = model.hparams.n_swa*(cparams.kv_unified ? cparams.n_seq_max : 1);
-    return size > win ? size - win : 0;
+    if (!ub_measure(n_tokens, c.comp, c.rt, op)) {
+        return false;
+    }
+    if (rt_has_pool(dev)) {
+        c.arena = (size_t) ((double) c.rt*rt_factor) + c.rt/16 + ((size_t) 4 << 20) + rt_fixed();
+    }
+    if (ecache && !ecache->released() && ecache->stage_wanted(n_tokens)) {
+        c.stage = ecache->stage_need();
+    }
+    return true;
 }
 
-// a prompt batch (docs/DECISIONS.md 78, 80): the ubatch its compute buffer is reserved for. The whole batch in one ubatch (with
-// the expert cache, each uncached expert is then uploaded once for the prompt) if its compute buffer and runtime temporaries
-// fit the device with the cache shrunk for them (whole layers, they come back in generation), else the largest that fits
-// (halves, multiples of 256), not below the batch's ubatch (n_ubatch). The K/V has grown for the batch by now (the zone step).
-// Planned and booked only: the admission makes the room (the cache gives) and reserves it
+// what those allocations hold now (the compute buffer, the temporaries, the staging area): an ubatch's need replaces it
+int64_t llama_context::ub_held() const {
+    ggml_backend_dev_t dev = zones_dev();
+    const int64_t comp  = zones_headroom_set ? (int64_t) zones_compute_bytes : (int64_t) zones_device_compute_bytes();
+    const int64_t rt    = rt_has_pool(dev) ? (int64_t) std::max(rt_pool_now(dev), rt_est) : 0;
+    const int64_t stage = ecache ? (int64_t) ecache->stage_bytes() : 0;
+    return comp + rt + stage;
+}
+
+// the memory's ubatch part grown for an ubatch of n tokens (docs/DECISIONS.md 82): booked before it is made, the room from
+// the expert cache (whole layers) and the flex steps as for any allocation; false if there is no room or it cannot grow
+bool llama_context::ub_mem_grow(uint32_t n_tokens) {
+    if (!memory) {
+        return true;
+    }
+    const size_t need = memory->ubatch_need(n_tokens);
+    if (need == 0) {
+        return true;
+    }
+    if (need == SIZE_MAX || parked || model.no_alloc()) {
+        return false;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    const int64_t keep = ecache && !ecache->released() && ecache->bytes() > 0 ? (int64_t) ecache->reserve() : 0;
+    if (zones_headroom_set) {
+        zones_clamp(false);
+        for (int i = 0; i < 8 && zones_headroom - keep < (int64_t) need; ++i) {
+            if (!zones_take((int64_t) need - (zones_headroom - keep))) {
+                break;
+            }
+        }
+        if (zones_headroom - keep < (int64_t) need) {
+            LLAMA_LOG_WARN("%s: zones: no room for the memory's ubatch part of %u tokens (%.0f MiB, the budget %.0f MiB)\n", __func__,
+                n_tokens, need / 1048576.0, (zones_headroom - keep) / 1048576.0);
+            return false;
+        }
+    } else {
+        int64_t real = 0;
+        if (zones_measure(real) && real - keep < (int64_t) need && ecache && !ecache->released()) {
+            ecache_fit(real - keep - (int64_t) need, "the memory's ubatch part needs room");
+        }
+        if (zones_measure(real) && real - keep < (int64_t) need) {
+            LLAMA_LOG_WARN("%s: zones: no room for the memory's ubatch part of %u tokens (%.0f MiB, %.0f MiB free)\n", __func__,
+                n_tokens, need / 1048576.0, std::max<int64_t>(0, real - keep) / 1048576.0);
+            return false;
+        }
+    }
+    const size_t held = memory->ubatch_held();
+    if (!memory->ubatch_grow(n_tokens)) {
+        return false;
+    }
+    const size_t grown = memory->ubatch_held() > held ? memory->ubatch_held() - held : 0;
+    if (zones_headroom_set) {
+        zones_headroom -= (int64_t) grown;
+    }
+    ub_mem_grown += grown;
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
+    return true;
+}
+
+// the generation: the memory's ubatch part back to n_ubatch once the cells in use allow it (a SWA K/V: when the window has
+// moved past the prompt's last ubatch), its room to the expert cache (docs/DECISIONS.md 82)
+void llama_context::ub_mem_trim() {
+    if (ub_mem_grown == 0 || !memory || parked || model.no_alloc()) {
+        return;
+    }
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    const size_t freed = memory->ubatch_trim(cparams.n_ubatch);
+    if (freed == 0) {
+        return;
+    }
+    ub_mem_grown = 0;
+    if (zones_headroom_set) {
+        zones_headroom += (int64_t) freed;
+        zones_retry_put_back = true;
+    }
+    gf_res_prev_active = nullptr;
+    sched_need_reserve = true;
+}
+
+// a prompt batch (docs/DECISIONS.md 78, 80, 82): the ubatch its device allocations are booked for. Each candidate (the whole
+// batch, then halves, multiples of 256, down to the current one) costs what ub_cost_of measures; it fits the budget as it is,
+// or with some of the expert cache. The cache's bytes a prompt takes are not free: every ubatch uploads the experts the
+// device does not hold (the staging area, the op offload), so a taken byte is uploaded once per ubatch and once more when
+// the cache grows back in the generation; a larger ubatch uploads the uncached experts fewer times. Both go over the same
+// bus, so the plan uploading the fewest bytes is the fastest: n_ub*(uncached + taken) + taken, the least wins (a tie: the
+// larger ubatch). No ratio and no cap of its own: LLAMA_EXPERT_CACHE_PROMPT_UBATCH caps the ubatch for an A/B only.
+// Planned and booked here: the memory's part grows now, the admission makes the rest of the room and reserves it
 void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
     // LLAMA_EXPERT_CACHE_PROMPT_ADAPT=0: the ubatch as given (the A/B)
     const char * adapt = getenv("LLAMA_EXPERT_CACHE_PROMPT_ADAPT");
@@ -1998,8 +2089,6 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
     if (cap_env > 0) {
         cap = std::min(cap, std::max(cap_env, cparams.n_ubatch));
     }
-    // what the memory takes in one ubatch (a SWA K/V: its size less the window; docs/DECISIONS.md 81)
-    cap = std::max(std::min(cap, memory_ubatch_max()), cparams.n_ubatch);
     const uint32_t base = std::min(cparams.n_ubatch, cap);
     const uint32_t cur  = ub_split();
     const uint32_t want = std::max(base, std::min<uint32_t>(cap, GGML_PAD(std::min(n_tokens, cap), 256)));
@@ -2007,61 +2096,90 @@ void llama_context::ecache_prompt_ubatch(uint32_t n_tokens) {
     if (!dev) {
         return;
     }
-    std::string why;
-    // what the prompt can have: the free budget, the part of the cache a prompt may take (LLAMA_EXPERT_CACHE_PROMPT_TAKE, a
-    // percentage of the cache at the prompt's start, 25; docs/DECISIONS.md 81: the warm experts stay for the answer, and
-    // what comes back after it is little), and what the compute buffer and the temporaries hold now
-    if (ec_prompt_cache0 == 0) {
-        ec_prompt_cache0 = ecache->bytes() + 1;
-    }
-    const char * take_env = getenv("LLAMA_EXPERT_CACHE_PROMPT_TAKE");
-    const int64_t take_pct = take_env ? std::max(0, std::min(100, atoi(take_env))) : 25;
-    const int64_t cache0   = (int64_t) ec_prompt_cache0 - 1;
-    const int64_t taken    = std::max<int64_t>(0, cache0 - (int64_t) ecache->bytes());
-    const int64_t cache    = std::min<int64_t>((int64_t) ecache->bytes(), std::max<int64_t>(0, cache0*take_pct/100 - taken));
-    const int64_t rt_now = rt_has_pool(dev) ? (int64_t) std::max(rt_pool_now(dev), rt_est) : 0;
-    int64_t avail = 0;
+    // the room the ubatch's allocations have without the cache: the free budget (less the reserve the cache keeps for the
+    // device's other users) and what they hold now
+    int64_t free_now = 0;
     if (zones_headroom_set) {
-        avail = zones_headroom - (int64_t) ecache->reserve() + cache + (int64_t) zones_compute_bytes + rt_now;
-    } else {
-        int64_t real = 0; // without the temporaries the pools do not hold yet
-        zones_measure(real);
-        avail = real - (int64_t) ecache->reserve() + cache + (int64_t) zones_device_compute_bytes() + rt_now;
+        free_now = zones_headroom;
+    } else if (!zones_measure(free_now)) {
+        // nothing measures the device (or the test aid fixes the budget): the device's figure, the test aid's budget
+        size_t f = 0, t = 0;
+        ggml_backend_dev_memory(dev, &f, &t);
+        free_now = (int64_t) f - (int64_t) zones_vram_margin - rt_pending() - comp_pending();
+        if (const char * env = getenv("LLAMA_ZONES_HEADROOM_MIB")) {
+            free_now = (int64_t) atoll(env)*1024*1024;
+        }
     }
+    const int64_t avail0 = free_now - (int64_t) ecache->reserve() + ub_held();
+    const int64_t cache  = (int64_t) ecache->bytes();
+    const int64_t unc    = std::max<int64_t>(0, (int64_t) ecache->all_bytes() - cache);
+    auto n_ub_of = [&](uint32_t n) { return (int64_t) ((n_tokens + n - 1)/n); };
+
+    std::string why;
     uint32_t chosen = cur;
+    ub_cost cc;
+    int64_t take = 0, best_up = INT64_MAX, up0 = -1;
+    uint32_t n0 = 0;
     if (want > cur || (want < cur/2 && want >= base)) {
         for (uint32_t n = want; ; ) {
-            size_t c = 0, r = 0;
-            if (!ub_measure(n, c, r)) {
+            ub_cost c;
+            if (ub_cost_of(n, c)) {
+                const int64_t need = (int64_t) c.need();
+                const int64_t b    = std::max<int64_t>(0, need - avail0);
+                if (b <= cache || n <= cur) {
+                    const int64_t up = n_ub_of(n)*(unc + b) + b;
+                    if (up < best_up) {
+                        best_up = up;
+                        chosen  = n;
+                        take    = b;
+                        cc      = c;
+                    }
+                    if (b == 0) {
+                        // fits without the cache: a smaller ubatch uploads more, the search ends
+                        n0  = n;
+                        up0 = up;
+                        break;
+                    }
+                } else if (why.empty()) {
+                    why = format("; no room for %u: %.0f MiB needed (the compute buffer %.0f, the temporaries %.0f, the memory's "
+                        "ubatch part %.1f, the staging area %.0f MiB), %.0f MiB with all %.0f MiB of the expert cache", n,
+                        need / 1048576.0, c.comp / 1048576.0, c.arena / 1048576.0, c.mem / 1048576.0, c.stage / 1048576.0,
+                        (avail0 + cache) / 1048576.0, cache / 1048576.0);
+                }
+            } else if (why.empty()) {
+                why = format("; no ubatch of %u: the memory cannot take it", n);
+            }
+            if (n <= cur && want > cur) {
                 break;
             }
-            const size_t a = (size_t) ((double) r*rt_factor) + r/16 + ((size_t) 4 << 20);
-            const int64_t need = (int64_t) (c + (rt_has_pool(dev) ? a + rt_fixed() : 0));
-            if (need <= avail || n <= cur) {
-                chosen = n;
-                break;
-            }
-            if (why.empty()) {
-                why = format("; no room for %u: %.0f MiB needed, %.0f MiB with %.0f MiB of the expert cache (a prompt takes up to "
-                    "%d%% of it)", want, need / 1048576.0, avail / 1048576.0, cache / 1048576.0, (int) take_pct);
-            }
-            const uint32_t next = std::max(GGML_PAD(n/2, 256), cur);
+            const uint32_t next = std::max(GGML_PAD(n/2, 256), want > cur ? cur : base);
             if (next >= n) {
                 break;
             }
             n = next;
         }
     }
-    if (chosen != cur) {
-        ub_plan(chosen);
+    std::string plan;
+    if (take > 0) {
+        plan = format("; the expert cache gives %.0f MiB for it: %.0f MiB uploaded for the prompt and the cache's growth back", take / 1048576.0,
+            best_up / 1048576.0);
+        plan += n0 > 0 ? format(" against %.0f MiB in ubatches of %u without it", up0 / 1048576.0, n0) : " (no ubatch fits without it)";
+    } else if (n0 > 0 && n0 < want && chosen == n0) {
+        plan = format("; the expert cache keeps its experts: a larger ubatch would upload more");
+    }
+    if (chosen != cur && !ub_plan(chosen)) {
+        why += format("; the ubatch of %u not planned (the memory's ubatch part did not grow)", chosen);
+        cc = ub_cost();
     }
     const uint32_t ub = ub_split();
     const uint32_t n_ub = (n_tokens + ub - 1)/ub;
     if (n_ub > 1 || ub != ub_last_logged || !why.empty()) {
         ub_last_logged = ub;
         LLAMA_LOG_INFO("%s: expert cache: the prompt of %u tokens in ubatches of %u tokens (%u ubatches; the compute buffer %.0f MiB, "
-            "the runtime temporaries %.0f MiB booked%s)\n", __func__, n_tokens, ub, n_ub,
-            (comp_plan > 0 && sched_need_reserve ? comp_plan : zones_device_compute_bytes()) / 1048576.0, rt_est / 1048576.0, why.c_str());
+            "the runtime temporaries %.0f MiB booked, the memory's ubatch part %.1f MiB, the staging area %.0f MiB%s%s)\n", __func__,
+            n_tokens, ub, n_ub, (comp_plan > 0 && sched_need_reserve ? comp_plan : zones_device_compute_bytes()) / 1048576.0,
+            rt_est / 1048576.0, memory->ubatch_held() / 1048576.0, std::max(ecache->stage_bytes(), cc.stage) / 1048576.0,
+            plan.c_str(), why.c_str());
     }
 }
 
@@ -4219,10 +4337,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // batch boundary: the zone rule and the debug moves run before this batch is queued (and accounted in the perf stats);
     // first the compute buffer of the expert cache's generation (a large batch books the large one: the zone step makes room)
     ecache_prompt = ecache && (int64_t) n_tokens_all > llama_expert_cache::max_batch();
-    if (ecache && !ecache_prompt) {
-        ec_prompt_cache0 = 0; // a prompt's take from the cache counts again from the next prompt (docs/DECISIONS.md 81)
-    }
     ecache_compute_mode(n_tokens_all);
+    if (!ecache_prompt && n_tokens_all <= cparams.n_ubatch) {
+        ub_mem_trim(); // the memory's ubatch part back once the generation's cells allow (docs/DECISIONS.md 82)
+    }
     ecache_stage_step(n_tokens_all);
     zones_step(n_tokens_all);
     ecache_prompt_ubatch(n_tokens_all); // the K/V grown for the batch by now (docs/DECISIONS.md 78)
@@ -4240,6 +4358,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
     flex_test_tokens += n_tokens_all;
+
+    // the memory takes the ubatch (docs/DECISIONS.md 82): a part of it that follows the ubatch was grown by the plan; one that
+    // was not (no plan: the ubatch as given) grows here under the same booking, else the ubatch is the one it was made for
+    {
+        const uint32_t ub_now = std::min(ub_split(), n_tokens_all);
+        if (memory->ubatch_cap() < ub_now && !ub_mem_grow(ub_now)) {
+            LLAMA_LOG_WARN("%s: the memory takes ubatches of up to %u tokens, not %u: the batch runs in ubatches of %u\n", __func__,
+                memory->ubatch_cap(), ub_now, cparams.n_ubatch);
+            ub_plan(cparams.n_ubatch);
+        }
+    }
 
     // the zones' rule (docs/DECISIONS.md 79, 80): the batch's device allocations booked before they are made (the compute
     // buffer, the temporaries' arena), no batch starts below a zero budget

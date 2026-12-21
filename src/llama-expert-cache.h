@@ -156,6 +156,7 @@ public:
     // device memory: now, with every expert of every cached layer, per expert step
     size_t bytes() const;
     size_t max_bytes() const;
+    size_t all_bytes() const; // every expert of every cached layer, without the limit (what a prompt's ubatch uploads, less the cache)
     size_t table_bytes() const;
     size_t min_step() const;
     size_t step() const; // the hysteresis of the resizes (LLAMA_EXPERT_CACHE_STEP_MIB)

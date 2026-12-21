@@ -175,19 +175,42 @@ static float test_val(uint32_t & s) {
     return ((float) ((s >> 8) & 0xffff) / 65535.0f - 0.5f) * 0.5f;
 }
 
-static bool write_model(const std::string & path, int n_layer = ::n_layer) {
+// the memory kinds of the ubatch rule's test (docs/DECISIONS.md 82): a K/V of the whole context (llama), a K/V with a SWA part
+// beside it (gpt-oss: every other layer SWA), a hybrid of a recurrent state and a K/V (lfm2moe: every other layer a short
+// convolution); all MoE, the same expert tensors
+enum test_arch { ARCH_LLAMA, ARCH_ISWA, ARCH_RECURRENT };
+static const int test_n_swa = 32;
+
+static bool write_model(const std::string & path, int n_layer = ::n_layer, test_arch arch = ARCH_LLAMA) {
+    const char * an = arch == ARCH_ISWA ? "gpt-oss" : arch == ARCH_RECURRENT ? "lfm2moe" : "llama";
+    auto key = [&](const char * k) { return std::string(an) + "." + k; };
     gguf_context * g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "llama");
+    gguf_set_val_str(g, "general.architecture", an);
     gguf_set_val_str(g, "general.name", "expert cache test");
-    gguf_set_val_u32(g, "llama.context_length", 256);
-    gguf_set_val_u32(g, "llama.embedding_length", n_embd);
-    gguf_set_val_u32(g, "llama.feed_forward_length", n_ff);
-    gguf_set_val_u32(g, "llama.block_count", n_layer);
-    gguf_set_val_u32(g, "llama.attention.head_count", n_head);
-    gguf_set_val_u32(g, "llama.attention.head_count_kv", n_head);
-    gguf_set_val_u32(g, "llama.expert_count", n_expert);
-    gguf_set_val_u32(g, "llama.expert_used_count", n_expert_used);
-    gguf_set_val_f32(g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(g, key("context_length").c_str(), 256);
+    gguf_set_val_u32(g, key("embedding_length").c_str(), n_embd);
+    gguf_set_val_u32(g, key("feed_forward_length").c_str(), n_ff);
+    gguf_set_val_u32(g, key("block_count").c_str(), n_layer);
+    gguf_set_val_u32(g, key("attention.head_count").c_str(), n_head);
+    if (arch == ARCH_RECURRENT) {
+        std::vector<uint32_t> kv(n_layer);
+        for (int il = 0; il < n_layer; ++il) {
+            kv[il] = il % 2 == 0 ? 0 : n_head; // 0: a short convolution layer (the recurrent state)
+        }
+        gguf_set_arr_data(g, key("attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, kv.data(), n_layer);
+        gguf_set_val_u32(g, key("shortconv.l_cache").c_str(), 3);
+        gguf_set_val_u32(g, key("expert_feed_forward_length").c_str(), n_ff);
+        gguf_set_val_u32(g, key("expert_gating_func").c_str(), 2); // sigmoid
+    } else {
+        gguf_set_val_u32(g, key("attention.head_count_kv").c_str(), n_head);
+    }
+    if (arch == ARCH_ISWA) {
+        gguf_set_val_u32(g, key("expert_feed_forward_length").c_str(), n_ff);
+        gguf_set_val_u32(g, key("attention.sliding_window").c_str(), test_n_swa);
+    }
+    gguf_set_val_u32(g, key("expert_count").c_str(), n_expert);
+    gguf_set_val_u32(g, key("expert_used_count").c_str(), n_expert_used);
+    gguf_set_val_f32(g, key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
     gguf_set_val_str(g, "tokenizer.ggml.model", "test");
     std::vector<std::string> toks(n_vocab);
     std::vector<const char *> tok_ptrs(n_vocab);
@@ -206,17 +229,41 @@ static bool write_model(const std::string & path, int n_layer = ::n_layer) {
     };
     std::vector<spec> specs = {
         { "token_embd.weight",  GGML_TYPE_Q8_0, n_embd, n_vocab, 1 },
-        { "output_norm.weight", GGML_TYPE_F32,  n_embd, 1,       1 },
+        { arch == ARCH_RECURRENT ? "token_embd_norm.weight" : "output_norm.weight", GGML_TYPE_F32, n_embd, 1, 1 },
         { "output.weight",      GGML_TYPE_Q8_0, n_embd, n_vocab, 1 },
     };
     for (int il = 0; il < n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
+        const bool conv = arch == ARCH_RECURRENT && il % 2 == 0;
         specs.push_back({ p + "attn_norm.weight",     GGML_TYPE_F32,  n_embd, 1,      1 });
-        specs.push_back({ p + "attn_q.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
-        specs.push_back({ p + "attn_k.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
-        specs.push_back({ p + "attn_v.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
-        specs.push_back({ p + "attn_output.weight",   GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
-        specs.push_back({ p + "ffn_norm.weight",      GGML_TYPE_F32,  n_embd, 1,      1 });
+        if (conv) {
+            specs.push_back({ p + "shortconv.conv.weight",     GGML_TYPE_F32,  3,      n_embd,   1 });
+            specs.push_back({ p + "shortconv.in_proj.weight",  GGML_TYPE_Q8_0, n_embd, 3*n_embd, 1 });
+            specs.push_back({ p + "shortconv.out_proj.weight", GGML_TYPE_Q8_0, n_embd, n_embd,   1 });
+        } else {
+            specs.push_back({ p + "attn_q.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+            specs.push_back({ p + "attn_k.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+            specs.push_back({ p + "attn_v.weight",        GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+            specs.push_back({ p + "attn_output.weight",   GGML_TYPE_Q8_0, n_embd, n_embd, 1 });
+        }
+        if (arch == ARCH_RECURRENT && !conv) {
+            specs.push_back({ p + "attn_q_norm.weight", GGML_TYPE_F32, n_embd/n_head, 1, 1 });
+            specs.push_back({ p + "attn_k_norm.weight", GGML_TYPE_F32, n_embd/n_head, 1, 1 });
+        }
+        if (arch == ARCH_ISWA) {
+            specs.push_back({ p + "post_attention_norm.weight", GGML_TYPE_F32, n_embd,   1, 1 });
+            specs.push_back({ p + "attn_output.bias",           GGML_TYPE_F32, n_embd,   1, 1 });
+            specs.push_back({ p + "attn_sinks.weight",          GGML_TYPE_F32, n_head,   1, 1 });
+            specs.push_back({ p + "ffn_gate_inp.bias",          GGML_TYPE_F32, n_expert, 1, 1 });
+            specs.push_back({ p + "ffn_gate_exps.bias",         GGML_TYPE_F32, n_ff,   n_expert, 1 });
+            specs.push_back({ p + "ffn_up_exps.bias",           GGML_TYPE_F32, n_ff,   n_expert, 1 });
+            specs.push_back({ p + "ffn_down_exps.bias",         GGML_TYPE_F32, n_embd, n_expert, 1 });
+        } else {
+            specs.push_back({ p + "ffn_norm.weight",      GGML_TYPE_F32,  n_embd, 1,      1 });
+        }
+        if (arch == ARCH_RECURRENT) {
+            specs.push_back({ p + "exp_probs_b.bias", GGML_TYPE_F32, n_expert, 1, 1 });
+        }
         specs.push_back({ p + "ffn_gate_inp.weight",  GGML_TYPE_F32,  n_embd, n_expert, 1 });
         specs.push_back({ p + "ffn_gate_exps.weight", GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert });
         specs.push_back({ p + "ffn_up_exps.weight",   GGML_TYPE_Q4_0, n_embd, n_ff,   n_expert });
@@ -949,20 +996,124 @@ static void test_prompt_ubatch(const std::string & path) {
         set_env("LLAMA_RT_TEST_KIB_PER_TOKEN", nullptr);
         set_env("LLAMA_RT_RESERVE_MIB", nullptr);
     }
-    // a prompt takes at most LLAMA_EXPERT_CACHE_PROMPT_TAKE percent of the cache for its ubatch (docs/DECISIONS.md 81): with 0
-    // the ubatch plan counts none of it
-    {
-        set_env("LLAMA_EXPERT_CACHE_PROMPT_TAKE", "0");
-        set_env("LLAMA_ZONES_HEADROOM_MIB", "3");
-        std::vector<float> got;
-        log_text.clear();
-        CHECK(run_ubatch(path, got), "take 0: the run");
-        CHECK(log_text.find("MiB of the expert cache (a prompt takes up to 0% of it)") != std::string::npos,
-            "take 0: the plan's line names the limit");
-        set_env("LLAMA_EXPERT_CACHE_PROMPT_TAKE", nullptr);
-    }
     set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+}
+
+// one rule for every device allocation whose size follows the ubatch (docs/DECISIONS.md 82): the same prompt (600 tokens in
+// one batch, n_ubatch 64) and 300 generated tokens on three memories, the same code and the same checks, no branch by kind: a
+// K/V of the whole context (llama), a K/V with a SWA part made for n_ubatch (gpt-oss), a recurrent state beside a K/V
+// (lfm2moe). Each: the prompt's ubatch from the budget (here all of it, 768), the memory takes it (the admission's line: the
+// memory's part and the tokens it takes, at least the ubatch), the logits as with the cache off (n_ubatch, the memory as
+// made), no failed slot; a memory part that grew for the prompt is back at its made size once the generation's window
+// allows it (the grown and the trimmed lines in pairs). A tight budget: the candidates' costs name the memory's part with
+// the others, the batch starts with the budget at zero or above
+static bool run_rule(const std::string & path, std::vector<float> & logits, int where = 0) {
+    llama_model_params mp = llama_model_default_params();
+    static const llama_model_tensor_buft_override ovr[] = {
+        { "\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    mp.n_gpu_layers          = where == 2 ? 0 : 99;
+    mp.tensor_buft_overrides = where == 0 ? ovr : nullptr;
+    mp.use_extra_bufts       = true;
+    mp.dual_buffer           = true;
+    mp.load_mode             = LLAMA_LOAD_MODE_NONE;
+    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    if (!model) {
+        return false;
+    }
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 1024;
+    cp.n_ctx_init      = 512;  // a dynamic KV (the SWA part made for n_ubatch is smaller)
+    cp.n_batch         = 1024;
+    cp.n_ubatch        = 64;
+    cp.n_threads       = 2;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.swa_full        = false; // as the server makes it: the SWA part holds the window and an ubatch
+    llama_context * ctx = llama_init_from_model(model, cp);
+    bool ok = ctx != nullptr && run_request(ctx, 600, 300, 0, logits);
+    llama_free(ctx);
+    llama_model_free(model);
+    return ok;
+}
+
+static std::string line_of(const std::string & text, const char * key) {
+    const size_t p = text.find(key);
+    return p == std::string::npos ? "" : text.substr(p, text.find('\n', p) - p);
+}
+
+static void test_ubatch_rule(const std::string & dir) {
+    struct m { test_arch arch; const char * name; };
+    const m models[] = {
+        { ARCH_LLAMA,     "the whole-context K/V" },
+        { ARCH_ISWA,      "the K/V with a SWA part" },
+        { ARCH_RECURRENT, "the recurrent state and a K/V" },
+    };
+    for (const auto & md : models) {
+        const std::string path = (std::filesystem::path(dir) / ("rule-" + std::to_string((int) md.arch) + ".gguf")).string();
+        CHECK(write_model(path, 4, md.arch), "rule, %s: the model written", md.name);
+        std::vector<float> ref, ref_dev;
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        log_text.clear();
+        const bool ran_ref = run_rule(path, ref);
+        CHECK(ran_ref, "rule, %s: the run without the cache", md.name);
+        CHECK(log_text.find(" > size = ") == std::string::npos, "rule, %s: no slot beyond the memory without the cache", md.name);
+        CHECK(run_rule(path, ref_dev, 1), "rule, %s: the run with the experts on the GPU", md.name);
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+        const double tol = 1e-3*std::max(1.0, max_abs(ref)) + 1.25*max_diff(ref, ref_dev);
+
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "64");
+        std::vector<float> got;
+        log_text.clear();
+        const bool ran = run_rule(path, got);
+        CHECK(ran, "rule, %s: the run", md.name);
+        const double d = max_diff(ref, got);
+        const std::string pl = line_of(log_text, "the prompt of 600 tokens in ubatches of ");
+        const std::string al = line_of(log_text, "a batch of 600 tokens starts with the budget at ");
+        printf("rule, %s: max |logit difference| %.3g (tolerance %.3g)\n  %s\n  %s\n", md.name, d, tol, pl.c_str(), al.c_str());
+        CHECK(ran && d <= tol, "rule, %s: the logits differ by %.3g > %.3g", md.name, d, tol);
+        // the prompt's own logits (one ubatch of 768 against ten of 64, the memory grown or not), within the device's difference
+        auto head = [](const std::vector<float> & v) { return std::vector<float>(v.begin(), v.begin() + std::min<size_t>(v.size(), n_vocab)); };
+        const double tol_p = 1e-3*std::max(1.0, max_abs(head(ref))) + 1.25*max_diff(head(ref), head(ref_dev));
+        const double dp = max_diff(head(ref), head(got));
+        printf("rule, %s: the prompt's logits %.3g (tolerance %.3g)\n", md.name, dp, tol_p);
+        CHECK(ran && dp <= tol_p, "rule, %s: the prompt's logits differ by %.3g > %.3g", md.name, dp, tol_p);
+        const double ub = pl.empty() ? 0 : atof(pl.c_str() + strlen("the prompt of 600 tokens in ubatches of "));
+        CHECK(ub == 768, "rule, %s: the prompt in one ubatch of 768 (%.0f)", md.name, ub);
+        const size_t pu = al.find("the memory's ubatch part ");
+        const size_t pt = al.find(" MiB (up to ", pu == std::string::npos ? 0 : pu);
+        const double takes = pt == std::string::npos ? 0 : atof(al.c_str() + pt + strlen(" MiB (up to "));
+        const double b = al.empty() ? -1 : atof(al.c_str() + strlen("a batch of 600 tokens starts with the budget at "));
+        CHECK(pu != std::string::npos && takes >= ub, "rule, %s: the memory takes the ubatch (%.0f tokens, the ubatch %.0f)",
+            md.name, takes, ub);
+        CHECK(b >= 0, "rule, %s: the batch starts with the budget at zero or above (%.0f)", md.name, b);
+        CHECK(log_text.find(" > size = ") == std::string::npos && log_text.find("failed to find a memory slot") == std::string::npos,
+            "rule, %s: no slot beyond the memory", md.name);
+        const int n_grown = count_of(log_text, "cells for an ubatch of ");
+        const int n_back  = count_of(log_text, "cells, back to an ubatch of ");
+        printf("rule, %s: the memory's part grown %d, back %d\n", md.name, n_grown, n_back);
+        CHECK(n_grown == n_back, "rule, %s: a grown memory part goes back (%d grown, %d back)", md.name, n_grown, n_back);
+        if (md.arch == ARCH_ISWA) {
+            // the one model whose memory has such a part: it did grow (the rule is not idle here)
+            CHECK(n_grown == 1, "rule, %s: the SWA part grew for the prompt's ubatch (%d)", md.name, n_grown);
+        }
+
+        // a tight budget: whatever the ubatch, the costs of the candidates name every part, the batch is admitted at zero or above
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "3");
+        got.clear();
+        log_text.clear();
+        CHECK(run_rule(path, got), "rule, %s, tight: the run", md.name);
+        const std::string tl = line_of(log_text, "the prompt of 600 tokens in ubatches of ");
+        const std::string ta = line_of(log_text, "a batch of 600 tokens starts with the budget at ");
+        printf("rule, %s, tight:\n  %s\n  %s\n", md.name, tl.c_str(), ta.c_str());
+        CHECK(tl.find("the memory's ubatch part") != std::string::npos, "rule, %s, tight: the plan's line names the memory's part", md.name);
+        const double bt = ta.empty() ? -1 : atof(ta.c_str() + strlen("a batch of 600 tokens starts with the budget at "));
+        CHECK(bt >= 0, "rule, %s, tight: the batch starts with the budget at zero or above (%.0f)", md.name, bt);
+        CHECK(log_text.find(" > size = ") == std::string::npos, "rule, %s, tight: no slot beyond the memory", md.name);
+        set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
+        std::filesystem::remove(path);
+    }
 }
 
 // the arena of a device pool (docs/DECISIONS.md 80, ggml_pool_arena): the blocks come from the reserved size only; one beyond it
@@ -1048,6 +1199,12 @@ int main() {
     // TEST_EXPERT_CACHE_ONLY=ubatch: the prompt ubatch part only (a test aid)
     if (getenv("TEST_EXPERT_CACHE_ONLY") && strcmp(getenv("TEST_EXPERT_CACHE_ONLY"), "ubatch") == 0) {
         test_prompt_ubatch(path_deep);
+        test_ubatch_rule(dir);
+        llama_backend_free();
+        return n_fail > 0 ? 1 : 0;
+    }
+    if (getenv("TEST_EXPERT_CACHE_ONLY") && strcmp(getenv("TEST_EXPERT_CACHE_ONLY"), "rule") == 0) {
+        test_ubatch_rule(dir);
         llama_backend_free();
         return n_fail > 0 ? 1 : 0;
     }
@@ -1065,6 +1222,7 @@ int main() {
         test_mixed(path, dir, true);
         test_stage(path_deep, true, n_layer_deep);
         test_prompt_ubatch(path_deep);
+        test_ubatch_rule(dir);
     } else {
         printf("no GPU in this build: the GPU part is skipped\n");
     }

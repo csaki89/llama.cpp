@@ -71,6 +71,13 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // the ubatch part (docs/DECISIONS.md 82): the attention's and the recurrent state's together
+    size_t   ubatch_held() const override;
+    size_t   ubatch_need(uint32_t n_tokens) const override;
+    bool     ubatch_grow(uint32_t n_tokens) override;
+    size_t   ubatch_trim(uint32_t n_tokens) override;
+    uint32_t ubatch_cap() const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
