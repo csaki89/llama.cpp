@@ -1776,6 +1776,7 @@ bool llama_context::zones_admit(uint32_t n_tokens) {
     rt_overflow_check();
     std::string steps;
     int64_t refused = 0; // a reservation the device refused within the booking: that much more room
+    int64_t margin  = 0; // what the margin gives (the last step, docs/DECISIONS.md 83)
     for (int round = 0; round < 64; ++round) {
         int64_t room = 0;
         if (zones_headroom_set) {
@@ -1793,6 +1794,7 @@ bool llama_context::zones_admit(uint32_t n_tokens) {
             return true;
         }
         room -= refused;
+        room += margin;
         // the room the expert cache leaves for the device's other users (LLAMA_EXPERT_CACHE_RESERVE_MIB) the batch leaves too while
         // the cache can give for it: another model's load measures it (docs/DECISIONS.md 80)
         if (ecache && !ecache->released() && ecache->bytes() > 0) {
@@ -1891,6 +1893,21 @@ bool llama_context::zones_admit(uint32_t n_tokens) {
             refused = 0;
             steps += format("%sa flex step off", steps.empty() ? "" : ", ");
             continue;
+        }
+        // 5. the margin (docs/DECISIONS.md 83): the device memory the fit target keeps free beside the placement. The load's
+        // placement fills the device up to it, so a batch's own growth (the K/V, its compute buffer and temporaries) beyond the
+        // flex band has nowhere else to go; the base let it into the margin. Here as far as the device really has it free
+        // (measured: the free memory less what is booked and not allocated), never beyond the margin
+        if (zones_vram_margin > 0) {
+            int64_t real = 0;
+            const int64_t m   = (int64_t) zones_vram_margin;
+            const int64_t can = zones_measure(real) ? std::min(m, real + m) : m;
+            if (can >= deficit && margin + deficit <= m) {
+                margin += deficit;
+                steps += format("%sthe margin gives %.0f MiB (of %.0f MiB the fit target keeps free; %.0f MiB free on the device beyond "
+                    "the budget)", steps.empty() ? "" : ", ", deficit / 1048576.0, m / 1048576.0, can / 1048576.0);
+                continue;
+            }
         }
         LLAMA_LOG_ERROR("%s: zones: no room for a batch of %u tokens: the budget is %.0f MiB below zero with nothing left to give (%s): "
             "the batch is not run\n", __func__, n_tokens, deficit / 1048576.0, steps.empty() ? "the expert cache empty, the smallest "
@@ -4337,6 +4354,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // batch boundary: the zone rule and the debug moves run before this batch is queued (and accounted in the perf stats);
     // first the compute buffer of the expert cache's generation (a large batch books the large one: the zone step makes room)
     ecache_prompt = ecache && (int64_t) n_tokens_all > llama_expert_cache::max_batch();
+    // the cache's background upload (docs/DECISIONS.md 83): the layers done are cached from this batch on; when the last one is
+    // done the cache may grow again (a growth waits while it runs)
+    if (ecache && !ecache->released() && ecache->bg_step()) {
+        zones_retry_put_back = true;
+    }
     ecache_compute_mode(n_tokens_all);
     if (!ecache_prompt && n_tokens_all <= cparams.n_ubatch) {
         ub_mem_trim(); // the memory's ubatch part back once the generation's cells allow (docs/DECISIONS.md 82)

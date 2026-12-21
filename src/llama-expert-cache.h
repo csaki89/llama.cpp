@@ -52,6 +52,7 @@ struct llama_expert_cache_params {
 struct llama_expert_cache_layer {
     int il = -1;
     int k  = 0; // cached experts (slots)
+    bool full = false; // every expert of the layer cached (the graph reads the banks only); not while its slots fill in the background
 
     // device: the slot of each expert (0 for the uncached ones, their result is masked), 1/0 per expert, and the expert
     // id for the CPU side (-1 for the cached ones: skipped there)
@@ -167,6 +168,11 @@ public:
     // returns the bytes now. whole: a shrink drops whole layers (the least used per byte), so nothing is uploaded again
     // (a prompt: its batches upload the experts anyway, only the cache's bytes count there)
     size_t resize(size_t target, const char * why, bool whole = false);
+
+    // the background upload of a growth (docs/DECISIONS.md 83): the layers whose uploads are done become cached (their tables
+    // written before the next graph); true once, when the last one is done (the caller may grow the cache again)
+    bool bg_step();
+    bool bg_active() const;
 
     // park / move: free every device allocation (banks, tables, device biases, the copy backend); restore on a backend
     // (the same device, or the new one after a move), empty banks: the zones grow them again

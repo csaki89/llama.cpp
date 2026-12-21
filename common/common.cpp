@@ -1268,17 +1268,29 @@ static uint32_t common_gguf_n_expert(const std::string & fname) {
 
 // expert cache (docs/DECISIONS.md 72): a MoE model keeps every expert in host memory (as --cpu-moe), the fit places the rest,
 // and the device memory left becomes the cache of the most used experts; LLAMA_EXPERT_CACHE=0 keeps the whole-layer placement
-static void common_expert_cache_placement(common_params & params, llama_model_params & mparams) {
+static size_t count_overrides_until_null(const std::vector<llama_model_tensor_buft_override> & v) {
+    size_t n = 0;
+    for (const auto & o : v) {
+        if (!o.pattern) {
+            break;
+        }
+        n++;
+    }
+    return n;
+}
+
+// returns true if it placed the experts (its override added)
+static bool common_expert_cache_placement(common_params & params, llama_model_params & mparams) {
     const char * env = getenv("LLAMA_EXPERT_CACHE");
     if ((env && strcmp(env, "0") == 0) || params.model.path.empty() || common_gguf_n_expert(params.model.path) == 0) {
-        return;
+        return false;
     }
     auto & ovr = params.tensor_buft_overrides;
     const llama_model_tensor_buft_override exps = llm_ffn_exps_cpu_override();
     size_t i = 0;
     for (; i < ovr.size() && ovr[i].pattern != nullptr; ++i) {
         if (strcmp(ovr[i].pattern, exps.pattern) == 0) {
-            return; // --cpu-moe given
+            return false; // --cpu-moe given
         }
     }
     if (i == ovr.size()) {
@@ -1292,6 +1304,7 @@ static void common_expert_cache_placement(common_params & params, llama_model_pa
     }
     mparams.tensor_buft_overrides = ovr.data();
     COM_INF("%s: expert cache: the experts of the MoE layers stay in host memory, the rest is placed on the devices\n", __func__);
+    return true;
 }
 
 // expert cache, the prompt (docs/DECISIONS.md 77, 78): the context takes a prompt in as few ubatches as its device memory
@@ -1314,11 +1327,29 @@ static void common_expert_cache_prompt_batch(const common_params & params, llama
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    common_expert_cache_placement(params, mparams);
+    const bool ec_placed = common_expert_cache_placement(params, mparams);
     common_expert_cache_prompt_batch(params, cparams);
     params.n_batch = (int32_t) cparams.n_batch;
 
     if (!params.fit_params) {
+        return;
+    }
+
+    // the expert cache placed the experts (its override the only one, docs/DECISIONS.md 83): the fit does not place tensors
+    // that are overridden (it stops there), and it is not needed: the rest goes on the devices as given, the device memory
+    // left is the cache's, which the zones size. Not a failure: no fit run, the dynamic KV as after a failed fit
+    if (ec_placed && count_overrides_until_null(params.tensor_buft_overrides) == 1) {
+        if (params.auto_zones && cparams.n_ctx > 0) {
+            const uint32_t n_ctx_init = std::min<uint32_t>(params.zones_ctx_init, cparams.n_ctx);
+            cparams.zone_vram_margin  = params.fit_params_target.empty() ? 0 : params.fit_params_target[0] - std::min(params.fit_params_target[0], params.zones_margin_mmproj);
+            if (n_ctx_init < cparams.n_ctx) {
+                cparams.n_ctx_init = n_ctx_init;
+            }
+            COM_INF("%s: auto zones: expert cache: the experts in host memory, the rest on the devices as given (no fit), the dynamic "
+                "KV (it starts at %u cells of %u), the device memory left to the cache\n", __func__, cparams.n_ctx_init, cparams.n_ctx);
+        } else {
+            COM_INF("%s: expert cache: the experts in host memory, the rest on the devices as given (no fit)\n", __func__);
+        }
         return;
     }
 

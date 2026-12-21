@@ -2744,7 +2744,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // by the op offload of the model's weights, whose ids are -1 for the cached ones (only the others are uploaded, no
         // copy on the device); each selection is computed once, the -1 rows of either sum are zero
         const int64_t n_used = selected_experts->ne[0];
-        const bool    all    = ecp->k >= ecp->n_expert;
+        const bool    all    = ecp->full; // every expert cached (not a layer whose slots fill in the background)
         ggml_tensor * ids    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
         ggml_tensor * ids_1d = ggml_reshape_1d(ctx0, ids, n_used*n_tokens);
         ggml_tensor * ids_bank = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, all ? ecp->slot_of : ecp->slot_neg, ids_1d), n_used, n_tokens);
@@ -2788,7 +2788,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // layer with every expert cached runs on the device only, and a CPU side with no expert to compute is skipped
         const int64_t n_used = selected_experts->ne[0];
         const int64_t n_ids  = n_used*n_tokens;
-        const bool    all    = ec->k >= ec->n_expert;
+        const bool    all    = ec->full; // every expert cached (not a layer whose slots fill in the background)
         ggml_tensor * ids    = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
         ggml_tensor * ids_1d = ggml_reshape_1d(ctx0, ids, n_ids);
         // the CPU side skips the cached experts (-1), the device side reads the slots and masks the uncached ones (weight 0)

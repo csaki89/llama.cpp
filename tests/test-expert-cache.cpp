@@ -819,6 +819,9 @@ static void test_stage(const std::string & path, bool gpu, int n_layer_model) {
 // ubatch of 768, with LLAMA_EXPERT_CACHE_PROMPT_UBATCH=128 in five, with a tight budget in smaller ones (a line says why);
 // the logits against the old placement (the same prompt, the cache off)
 // where: 0 the experts in host memory (the cache's placement), 1 every weight on the GPU, 2 every weight on the CPU
+static size_t   test_margin = 0; // the context's zone_vram_margin (the fit target's free memory) in run_ubatch
+static uint32_t test_flex   = 0; // flex layers in run_ubatch (the zones' rule without the cache)
+
 static bool run_ubatch(const std::string & path, std::vector<float> & logits, int where = 0) {
     llama_model_params mp = llama_model_default_params();
     static const llama_model_tensor_buft_override ovr[] = {
@@ -830,6 +833,7 @@ static bool run_ubatch(const std::string & path, std::vector<float> & logits, in
     mp.use_extra_bufts       = true;
     mp.dual_buffer           = true;
     mp.load_mode             = LLAMA_LOAD_MODE_NONE;
+    mp.flex_layers           = test_flex;
     llama_model * model = llama_model_load_from_file(path.c_str(), mp);
     if (!model) {
         return false;
@@ -841,6 +845,7 @@ static bool run_ubatch(const std::string & path, std::vector<float> & logits, in
     cp.n_ubatch        = 64;
     cp.n_threads       = 2;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.zone_vram_margin = test_margin;
     llama_context * ctx = llama_init_from_model(model, cp);
     bool ok = ctx != nullptr && run_request(ctx, 600, 3, 0, logits);
     if (ok) {
@@ -920,6 +925,33 @@ static void test_prompt_ubatch(const std::string & path) {
         CHECK(!ran, "ubatch, budget -8 MiB: a batch below a zero budget is not run");
         CHECK(log_text.find("the batch is not run") != std::string::npos, "ubatch, budget -8 MiB: the line of the refused batch");
     }
+    // the margin (docs/DECISIONS.md 83): without the cache and with no flex step, a budget below zero (the test aid's -8 MiB)
+    // that the margin the fit target keeps free covers: the batch runs (the admission's line says the margin gave), the logits
+    // as the reference's; a margin smaller than the deficit: the batch is not run
+    {
+        set_env("LLAMA_EXPERT_CACHE", "0");
+        set_env("LLAMA_ZONES_HEADROOM_MIB", "-8");
+        set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+        test_flex = 2;
+        for (const size_t mib : { (size_t) 64, (size_t) 4 }) {
+            test_margin = mib << 20;
+            std::vector<float> got;
+            log_text.clear();
+            const bool ran = run_ubatch(path, got);
+            const std::string line = log_text.find("the margin gives") == std::string::npos ? "" :
+                log_text.substr(log_text.find("the margin gives"), 120);
+            printf("no cache, budget -8 MiB, margin %zu MiB: %s; %s\n", mib, ran ? "ran" : "not run", line.c_str());
+            if (mib == 64) {
+                CHECK(ran && !line.empty(), "margin 64 MiB: the batch runs, the margin gives");
+                CHECK(!ran || max_diff(ref, got) <= tol_tight, "margin 64 MiB: the logits differ by %.3g > %.3g (the flex layers on the CPU)", max_diff(ref, got), tol_tight);
+            } else {
+                CHECK(!ran && log_text.find("the batch is not run") != std::string::npos, "margin 4 MiB: the batch is not run");
+            }
+        }
+        test_margin = 0;
+        test_flex   = 0;
+        set_env("LLAMA_EXPERT_CACHE", nullptr);
+    }
     // the runtime temporaries in the admission (docs/DECISIONS.md 80): a device pool simulated on this backend (the test aid,
     // KiB per token of the ubatch for the largest node, no fixed part): the booking is the arena for the planned ubatch, made
     // before the batch; the line shows it; with the bound above the budget the ubatch gets smaller (the logits as before), and
@@ -998,6 +1030,38 @@ static void test_prompt_ubatch(const std::string & path) {
     }
     set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
     set_env("LLAMA_EXPERT_CACHE_PROMPT_UBATCH", nullptr);
+}
+
+// the background upload of a growth (docs/DECISIONS.md 83): the cache's growth allocates the slots at once and uploads the
+// experts on the copy stream, the generation goes on meanwhile with those experts on the CPU side; each queued upload is done
+// and made cached (the lines in pairs), the logits as the reference's (the cache off) within the device's difference; with
+// LLAMA_EXPERT_CACHE_BG_UPLOAD=0 the uploads wait in the resize (no such line), the same logits
+static void test_bg_upload(const std::string & path) {
+    std::vector<float> ref, ref_dev;
+    set_env("LLAMA_EXPERT_CACHE", "0");
+    CHECK(run_ubatch(path, ref), "background: the run without the cache");
+    CHECK(run_ubatch(path, ref_dev, 1), "background: the run with the experts on the GPU");
+    set_env("LLAMA_EXPERT_CACHE", nullptr);
+    const double tol = 1e-3*std::max(1.0, max_abs(ref)) + 1.25*max_diff(ref, ref_dev);
+    set_env("LLAMA_ZONES_HEADROOM_MIB", "64");
+    for (const char * bg : { (const char *) nullptr, "0" }) {
+        set_env("LLAMA_EXPERT_CACHE_BG_UPLOAD", bg);
+        std::vector<float> got;
+        log_text.clear();
+        const bool ran = run_ubatch(path, got);
+        const int n_q = count_of(log_text, "uploading in the background");
+        const int n_d = count_of(log_text, "the background upload done");
+        const double d = max_diff(ref, got);
+        printf("background %s: %d queued, %d done; max |logit difference| %.3g (tolerance %.3g)\n", bg ? "off" : "on", n_q, n_d, d, tol);
+        CHECK(ran && d <= tol, "background %s: the logits differ by %.3g > %.3g", bg ? "off" : "on", d, tol);
+        if (bg) {
+            CHECK(n_q == 0 && n_d == 0, "background off: no background upload (%d, %d)", n_q, n_d);
+        } else {
+            CHECK(n_q >= 1 && n_q == n_d, "background on: every queued upload done (%d queued, %d done)", n_q, n_d);
+        }
+    }
+    set_env("LLAMA_EXPERT_CACHE_BG_UPLOAD", nullptr);
+    set_env("LLAMA_ZONES_HEADROOM_MIB", nullptr);
 }
 
 // one rule for every device allocation whose size follows the ubatch (docs/DECISIONS.md 82): the same prompt (600 tokens in
@@ -1203,6 +1267,11 @@ int main() {
         llama_backend_free();
         return n_fail > 0 ? 1 : 0;
     }
+    if (getenv("TEST_EXPERT_CACHE_ONLY") && strcmp(getenv("TEST_EXPERT_CACHE_ONLY"), "bg") == 0) {
+        test_bg_upload(path_deep);
+        llama_backend_free();
+        return n_fail > 0 ? 1 : 0;
+    }
     if (getenv("TEST_EXPERT_CACHE_ONLY") && strcmp(getenv("TEST_EXPERT_CACHE_ONLY"), "rule") == 0) {
         test_ubatch_rule(dir);
         llama_backend_free();
@@ -1223,6 +1292,7 @@ int main() {
         test_stage(path_deep, true, n_layer_deep);
         test_prompt_ubatch(path_deep);
         test_ubatch_rule(dir);
+        test_bg_upload(path_deep);
     } else {
         printf("no GPU in this build: the GPU part is skipped\n");
     }

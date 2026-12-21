@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <functional>
 #include <atomic>
+#include <thread>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -467,6 +468,7 @@ struct llama_expert_cache::impl {
 
     void release_device() {
         stream_wait();
+        bg_finish();
         stage_free();
         if (copy_backend) {
             ggml_backend_synchronize(copy_backend);
@@ -582,6 +584,7 @@ struct llama_expert_cache::impl {
 
     // the host mirrors from the slot assignment, and the device tables (async on the compute stream unless sync)
     void write_tables(layer & L, bool async) {
+        int n_cached = 0;
         for (int e = 0; e < L.n_expert; ++e) {
             const int s = L.expert_slot[e];
             L.h_slot[e] = s >= 0 ? s : 0;
@@ -589,6 +592,13 @@ struct llama_expert_cache::impl {
             L.h_cpu[e]  = s >= 0 ? -1 : e;
             L.h_slot_neg[e]  = s >= 0 ? s : -1;
             L.h_id_cached[e] = s >= 0 ? e : -1;
+            n_cached += s >= 0;
+        }
+        // every expert cached: the graph reads the banks only (a layer filling in the background is not, until its last upload)
+        const bool full = L.n_expert > 0 && n_cached == L.n_expert;
+        if (L.g.full != full) {
+            L.g.full = full;
+            gen++;
         }
         if (!L.g.slot_of) {
             return;
@@ -689,6 +699,112 @@ struct llama_expert_cache::impl {
     // the layers a whole-layer shrink (a prompt's room) dropped, with their slot count (0: none): a growth gives them back first
     std::vector<int> dropped_k;
 
+    // the background upload of a growth (docs/DECISIONS.md 83): a growth allocates the layers' new slots at once and queues the
+    // uploads of the experts that were not cached on the copy stream, one event per layer; a waiter thread waits for the
+    // events in order, the main thread makes each layer's experts cached once its event is done (bg_step, before a graph).
+    // Until then they are not cached: the generation computes them on the CPU side as before the growth, nothing waits.
+    // LLAMA_EXPERT_CACHE_BG_UPLOAD=0: the uploads wait in the resize (the A/B)
+    struct bg_layer {
+        int il = -1;
+        std::vector<std::pair<int, int>> es; // (expert, slot)
+        ggml_backend_event_t ev = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<bg_layer> bg;
+    size_t              bg_committed = 0;
+    std::atomic<size_t> bg_done{0};
+    std::thread         bg_thread;
+    int64_t             bg_t0 = 0;
+    size_t              bg_total = 0;
+    uint64_t            bg_tokens = 0;
+    bool                bg_finished = false;
+
+    bool bg_allowed() const {
+        const char * env = getenv("LLAMA_EXPERT_CACHE_BG_UPLOAD");
+        const bool on = !(env && strcmp(env, "0") == 0);
+        return on && copy_backend != nullptr && !released;
+    }
+
+    // the queued layers' uploads on the copy stream and the waiter; the new banks are fresh (nothing reads their slots)
+    void bg_start(std::vector<bg_layer> && jobs) {
+        for (auto & j : jobs) {
+            layer & L = layers[j.il];
+            for (const auto & [e, sl] : j.es) {
+                for (size_t i = 0; i < L.src.size(); ++i) {
+                    const size_t eb = L.src[i]->nb[2];
+                    ggml_backend_tensor_set_async(copy_backend, L.bank[i], (const uint8_t *) L.src[i]->data + e*eb, sl*eb, eb);
+                }
+            }
+            j.ev = ggml_backend_event_new(dev);
+            if (j.ev) {
+                ggml_backend_event_record(j.ev, copy_backend);
+            }
+        }
+        bg = std::move(jobs);
+        bg_committed = 0;
+        bg_done.store(0);
+        bg_t0 = ggml_time_us();
+        bg_total = 0;
+        for (const auto & j : bg) {
+            bg_total += j.bytes;
+        }
+        bg_tokens = 0;
+        bg_thread = std::thread([this]() {
+            for (size_t i = 0; i < bg.size(); ++i) {
+                if (bg[i].ev) {
+                    ggml_backend_event_synchronize(bg[i].ev);
+                } else {
+                    ggml_backend_synchronize(copy_backend);
+                }
+                bg_done.store(i + 1);
+            }
+        });
+    }
+
+    // the layers done since the last call become cached; true when the last one is done
+    bool bg_poll() {
+        if (bg.empty()) {
+            return false;
+        }
+        const size_t done = bg_done.load();
+        for (; bg_committed < done; ++bg_committed) {
+            bg_layer & j = bg[bg_committed];
+            layer & L = layers[j.il];
+            for (const auto & [e, sl] : j.es) {
+                L.expert_slot[e]  = sl;
+                L.slot_expert[sl] = e;
+            }
+            write_tables(L, true);
+        }
+        if (bg_committed < bg.size()) {
+            return false;
+        }
+        if (bg_thread.joinable()) {
+            bg_thread.join();
+        }
+        for (auto & j : bg) {
+            if (j.ev) {
+                ggml_backend_event_free(j.ev);
+            }
+        }
+        LLAMA_LOG_INFO("%s: expert cache: the background upload done: %zu layers, %.0f MiB in %.1f ms, %llu tokens generated meanwhile\n",
+            __func__, bg.size(), bg_total / 1048576.0, (ggml_time_us() - bg_t0) / 1000.0, (unsigned long long) bg_tokens);
+        bg.clear();
+        bg_committed = 0;
+        return true;
+    }
+
+    // wait for the background upload and make it cached (a shrink, a park, the exit)
+    void bg_finish() {
+        if (bg.empty()) {
+            return;
+        }
+        if (bg_thread.joinable()) {
+            bg_thread.join();
+        }
+        bg_poll();
+    }
+
     // the dropped layers back at their slot counts, the most used per byte first, within the target; false if there is none
     // to restore (the growth then adds slots by value)
     template <typename F>
@@ -737,6 +853,13 @@ struct llama_expert_cache::impl {
         }
         if (params.max_bytes > 0) {
             target = std::min(target, params.max_bytes);
+        }
+        if (!bg.empty()) {
+            // a growth waits for the background upload (bg_step tells the caller when it is done); a shrink needs the room now
+            if (target >= bytes()) {
+                return bytes();
+            }
+            bg_finish();
         }
         finish_pending(true);
         // the uploads that finished are cached now: the device tables of every layer say so before the next graph (a layer
@@ -818,16 +941,30 @@ struct llama_expert_cache::impl {
         const size_t before = bytes();
         int n_changed = 0;
         size_t uploaded = 0, n_copied = 0;
+        const bool bg_up = grow && bg_allowed();
+        std::vector<bg_layer> jobs;
         for (int il : cached_il) {
             layer & L = layers[il];
             if (nk[il] == L.k) {
                 continue;
             }
-            if (!realloc_layer(L, nk[il], order[il], uploaded, n_copied)) {
+            bg_layer job;
+            job.il = il;
+            if (!realloc_layer(L, nk[il], order[il], uploaded, n_copied, bg_up && nk[il] > L.k ? &job : nullptr)) {
                 LLAMA_LOG_WARN("%s: expert cache: layer %d: allocating %d slots failed, the layer keeps %d\n", __func__, il, nk[il], L.k);
                 continue;
             }
             n_changed++;
+            if (!job.es.empty()) {
+                jobs.push_back(std::move(job));
+            }
+        }
+        size_t bg_bytes = 0;
+        for (const auto & j : jobs) {
+            bg_bytes += j.bytes;
+        }
+        if (!jobs.empty()) {
+            bg_start(std::move(jobs));
         }
         if (n_changed > 0) {
             gen++;
@@ -839,17 +976,19 @@ struct llama_expert_cache::impl {
                 slots += layers[il].k;
             }
             LLAMA_LOG_INFO("%s: expert cache: %s: %.0f -> %.0f MiB (target %.0f MiB), %d slots (%d..%d per layer), %d layers %s, "
-                "%.0f MiB uploaded, %.0f MiB copied on the device, %.1f ms\n", __func__, why, before / 1048576.0, bytes() / 1048576.0,
+                "%.0f MiB uploaded, %.0f MiB copied on the device, %.1f ms%s\n", __func__, why, before / 1048576.0, bytes() / 1048576.0,
                 target / 1048576.0, slots, kmin, kmax, n_changed, !grow && whole ? "dropped whole" : "reallocated", uploaded / 1048576.0,
-                n_copied / 1048576.0, (ggml_time_us() - t0) / 1000.0);
+                n_copied / 1048576.0, (ggml_time_us() - t0) / 1000.0, bg_bytes > 0 ?
+                format("; %.0f MiB uploading in the background (%zu layers, their experts on the CPU side until done)",
+                    bg_bytes / 1048576.0, bg.size()).c_str() : "");
             r_resize_us += ggml_time_us() - t0;
-            r_resize_up += uploaded;
+            r_resize_up += uploaded + bg_bytes;
             r_resizes++;
         }
         return bytes();
     }
 
-    bool realloc_layer(layer & L, int k, const std::vector<int> & order, size_t & uploaded, size_t & copied) {
+    bool realloc_layer(layer & L, int k, const std::vector<int> & order, size_t & uploaded, size_t & copied, bg_layer * bgj = nullptr) {
         // the experts to keep, in keep order (a shrink keeps cached ones only, a growth keeps every cached one)
         std::vector<int> keep(order.begin(), order.begin() + k);
         // a shrink frees the old buffer first and uploads the kept experts from host memory: no second buffer on a full device
@@ -914,6 +1053,15 @@ struct llama_expert_cache::impl {
                     ggml_tensor tv_dst = ec_slots_view(nbank[i], s, 1);
                     ggml_backend_tensor_copy_async(dev_backend, dev_backend, &tv_src, &tv_dst);
                     copied += eb;
+                } else if (bgj) {
+                    // the background upload (bg_start): the slot is the expert's, not cached until its upload is done
+                    if (i == 0) {
+                        bgj->es.emplace_back(e, s);
+                        nslot_expert[s] = -1;
+                        nexpert_slot[e] = -1;
+                    }
+                    bgj->bytes += eb;
+                    continue;
                 } else {
                     ggml_backend_tensor_set_async(dev_backend, nbank[i], (const uint8_t *) L.src[i]->data + e*eb, s*eb, eb);
                     uploaded += eb;
@@ -1600,7 +1748,8 @@ struct llama_expert_cache::impl {
             }
             L.win_total = L.win_hit = 0;
 
-            if (!params.adapt || L.k == 0 || params.max_swaps == 0 || released) {
+            // no swap while the background upload fills slots (its experts are taken already)
+            if (!params.adapt || L.k == 0 || params.max_swaps == 0 || released || !bg.empty()) {
                 continue;
             }
             // the best not cached against the worst cached: a swap if the counter is higher by at least one selection
@@ -1900,6 +2049,9 @@ bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
     }
     pimpl->win_tokens += n_tokens;
     pimpl->r_tokens   += n_tokens;
+    if (!pimpl->bg.empty()) {
+        pimpl->bg_tokens += n_tokens;
+    }
     pimpl->timing_next = false; // the next timed token: every few windows, and the first of the next request (report)
     if (pimpl->win_tokens < pimpl->params.window) {
         return false;
@@ -1908,6 +2060,14 @@ bool llama_expert_cache::after_ubatch(int64_t n_tokens, bool generation) {
     pimpl->win_tokens = 0;
     changed = pimpl->update_prefill() || changed;
     return changed;
+}
+
+bool llama_expert_cache::bg_step() {
+    return pimpl->bg_poll();
+}
+
+bool llama_expert_cache::bg_active() const {
+    return !pimpl->bg.empty();
 }
 
 bool llama_expert_cache::want_timing() const {
@@ -1967,7 +2127,7 @@ const llama_expert_cache_layer * llama_expert_cache::stage_layer(int il, int64_t
     }
     const auto & L = P.layers[il];
     // a layer with every expert cached reads the banks only (the prompt's old path takes it, nothing to upload)
-    if (L.k >= L.n_expert || L.g.stage.empty()) {
+    if (L.g.full || L.g.stage.empty()) {
         return nullptr;
     }
     return &L.g;
@@ -2053,7 +2213,7 @@ void llama_expert_cache::report(int slot, int task) {
         const uint64_t ls = L.r_cpu_runs + L.r_cpu_skips;
         LLAMA_LOG_INFO("expert_cache: slot %d, task %d: layer %d: %d slots, hit %.1f%% of %llu, %llu swaps (%.1f MiB), CPU side %s%s\n",
             slot, task, il, L.k, lt ? 100.0*lh/lt : 0.0, (unsigned long long) lt, (unsigned long long) L.r_swaps, L.r_swap_bytes / 1048576.0,
-            L.k >= L.n_expert ? "none (every expert cached)" : ls ? format("skipped in %.0f%% of the tokens", 100.0*L.r_cpu_skips/ls).c_str() : "-",
+            L.g.full ? "none (every expert cached)" : ls ? format("skipped in %.0f%% of the tokens", 100.0*L.r_cpu_skips/ls).c_str() : "-",
             L.r_timed ? format(", per token: CPU %.3f ms, device %.3f ms, readback %.3f ms (%llu timed)", L.r_cpu_us / L.r_timed / 1000.0,
                 L.r_gpu_us / L.r_timed / 1000.0, L.r_copy_us / L.r_timed / 1000.0, (unsigned long long) L.r_timed).c_str() : "");
         L.r_total = L.r_hit = L.r_swaps = L.r_swap_bytes = L.r_timed = L.r_timed_skips = 0;
